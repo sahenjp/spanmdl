@@ -1,0 +1,289 @@
+use crate::model::{normalize_text, SpanEngine};
+use serde::Serialize;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StateDiff {
+    pub anchor: String,
+    pub earlier_record_id: String,
+    pub later_record_id: String,
+    pub earlier_source: String,
+    pub later_source: String,
+    pub earlier_text: String,
+    pub later_text: String,
+    pub score: f64,
+}
+
+#[derive(Clone)]
+struct LineRow {
+    record_index: usize,
+    line: String,
+    order: i64,
+}
+
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    let mut count = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn byte_len_for_chars(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn trim_snippet(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let end = byte_len_for_chars(trimmed, max_chars);
+    trimmed[..end].trim().to_owned()
+}
+
+fn motif_overlap(a: &str, b: &str) -> f64 {
+    fn motifs(text: &str) -> HashSet<(char, char)> {
+        let chars: Vec<char> = normalize_text(text).text.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    }
+    let ma = motifs(a);
+    let mb = motifs(b);
+    if ma.is_empty() || mb.is_empty() {
+        return 0.0;
+    }
+    let intersection = ma.intersection(&mb).count() as f64;
+    let union = ma.union(&mb).count() as f64;
+    intersection / union
+}
+
+fn mean_bits(engine: &SpanEngine, text: &str) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let normalized = normalize_text(text);
+    let bits = engine.model.bits_for_normalized(&normalized.text);
+    if bits.is_empty() {
+        0.0
+    } else {
+        bits.iter().map(|bit| f64::from(*bit)).sum::<f64>() / bits.len() as f64
+    }
+}
+
+fn query_activated(line: &str, normalized_query: &str) -> bool {
+    if normalized_query.is_empty() {
+        return false;
+    }
+    let normalized_line = normalize_text(line).text;
+    let positions: Vec<usize> = normalized_line
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(normalized_line.len()))
+        .collect();
+    for width in [8usize, 6, 4, 3, 2] {
+        if positions.len() <= width {
+            continue;
+        }
+        for start in 0..positions.len() - width {
+            let slice = &normalized_line[positions[start]..positions[start + width]];
+            let non_ascii = slice.chars().any(|c| (c as u32) > 0x7f);
+            if (width >= 4 || non_ascii)
+                && slice
+                    .chars()
+                    .any(|c| c.is_alphanumeric() || (c as u32) > 0x7f)
+                && normalized_query.contains(slice)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn distinct_state(row_a: &LineRow, row_b: &LineRow, engine: &SpanEngine) -> bool {
+    let a = &engine.records[row_a.record_index];
+    let b = &engine.records[row_b.record_index];
+    match (a.timestamp_epoch, b.timestamp_epoch) {
+        (Some(x), Some(y)) if x != y => return true,
+        _ => {}
+    }
+    match (&a.timestamp_label, &b.timestamp_label) {
+        (Some(x), Some(y)) if x != y => return true,
+        _ => {}
+    }
+    match (&a.session_id, &b.session_id) {
+        (Some(x), Some(y)) if x != y => return true,
+        _ => {}
+    }
+    a.source != b.source
+}
+
+pub fn detect_state_diffs(
+    engine: &SpanEngine,
+    query: &str,
+    activated_records: &HashSet<usize>,
+) -> Vec<StateDiff> {
+    let normalized_query = normalize_text(query).text;
+    let mut rows = Vec::new();
+    for &record_index in activated_records.iter().take(48) {
+        let Some(record) = engine.record(record_index) else {
+            continue;
+        };
+        for line in record.text.lines().take(80) {
+            let trimmed = line.trim();
+            let char_len = trimmed.chars().count();
+            if !(8..=260).contains(&char_len) {
+                continue;
+            }
+            if !query_activated(trimmed, &normalized_query) {
+                continue;
+            }
+            rows.push(LineRow {
+                record_index,
+                line: trimmed.to_owned(),
+                order: record.timestamp_epoch.unwrap_or(record_index as i64),
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.record_index
+            .cmp(&b.record_index)
+            .then(a.line.cmp(&b.line))
+    });
+    rows.dedup_by(|a, b| a.record_index == b.record_index && a.line == b.line);
+
+    let mut diffs = Vec::new();
+    for left in 0..rows.len() {
+        for right in left + 1..rows.len() {
+            let a = &rows[left];
+            let b = &rows[right];
+            if a.record_index == b.record_index || !distinct_state(a, b, engine) {
+                continue;
+            }
+            let prefix_chars = common_prefix_chars(&a.line, &b.line);
+            if prefix_chars < 8 {
+                continue;
+            }
+            let prefix_bytes_a = byte_len_for_chars(&a.line, prefix_chars);
+            let prefix_bytes_b = byte_len_for_chars(&b.line, prefix_chars);
+            let prefix = &a.line[..prefix_bytes_a];
+            if prefix
+                .chars()
+                .all(|c| c.is_ascii_whitespace() || c.is_ascii_punctuation())
+            {
+                continue;
+            }
+            if !query_activated(prefix, &normalized_query) {
+                continue;
+            }
+            let raw_suffix_a = a.line[prefix_bytes_a..].trim();
+            let raw_suffix_b = b.line[prefix_bytes_b..].trim();
+            if raw_suffix_a == raw_suffix_b
+                || raw_suffix_a.chars().count() < 2
+                || raw_suffix_b.chars().count() < 2
+            {
+                continue;
+            }
+            let chars_a: Vec<char> = raw_suffix_a.chars().collect();
+            let chars_b: Vec<char> = raw_suffix_b.chars().collect();
+            let mut common_tail = 0usize;
+            while common_tail < chars_a.len().min(chars_b.len())
+                && chars_a[chars_a.len() - 1 - common_tail]
+                    == chars_b[chars_b.len() - 1 - common_tail]
+            {
+                common_tail += 1;
+            }
+            let strip_tail = common_tail >= 3;
+            let effective_a = if strip_tail && chars_a.len() > common_tail + 1 {
+                chars_a[..chars_a.len() - common_tail]
+                    .iter()
+                    .collect::<String>()
+            } else {
+                raw_suffix_a.to_owned()
+            };
+            let effective_b = if strip_tail && chars_b.len() > common_tail + 1 {
+                chars_b[..chars_b.len() - common_tail]
+                    .iter()
+                    .collect::<String>()
+            } else {
+                raw_suffix_b.to_owned()
+            };
+            let suffix_a = effective_a.as_str();
+            let suffix_b = effective_b.as_str();
+            if suffix_a == suffix_b || suffix_a.chars().count() < 2 || suffix_b.chars().count() < 2
+            {
+                continue;
+            }
+            let overlap = motif_overlap(suffix_a, suffix_b);
+            if overlap > 0.45 {
+                continue;
+            }
+            let anchor_bits = mean_bits(engine, prefix);
+            let continuation_bits = mean_bits(engine, suffix_a).max(mean_bits(engine, suffix_b));
+            if anchor_bits < 1.65 || continuation_bits < 2.2 {
+                continue;
+            }
+            let score = anchor_bits * prefix_chars as f64
+                + continuation_bits * (suffix_a.chars().count() + suffix_b.chars().count()) as f64
+                    / 2.0
+                - overlap * 8.0;
+            let (earlier, later) = if a.order <= b.order { (a, b) } else { (b, a) };
+            diffs.push(StateDiff {
+                anchor: trim_snippet(prefix, 80),
+                earlier_record_id: engine.records[earlier.record_index].id.clone(),
+                later_record_id: engine.records[later.record_index].id.clone(),
+                earlier_source: engine.records[earlier.record_index].source.clone(),
+                later_source: engine.records[later.record_index].source.clone(),
+                earlier_text: trim_snippet(&earlier.line, 150),
+                later_text: trim_snippet(&later.line, 150),
+                score,
+            });
+        }
+    }
+    diffs.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.anchor.cmp(&b.anchor))
+            .then(a.earlier_record_id.cmp(&b.earlier_record_id))
+    });
+    diffs.dedup_by(|a, b| {
+        a.anchor == b.anchor && a.earlier_text == b.earlier_text && a.later_text == b.later_text
+    });
+    diffs.truncate(3);
+    diffs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RecordInput;
+
+    #[test]
+    fn detects_prefix_fork_without_rules() {
+        let mut engine = SpanEngine::new();
+        for (id, session, text) in [
+            ("a", "s1", "Alice lives in Austin."),
+            ("b", "s2", "Alice lives in Seattle."),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: id.into(),
+                timestamp_epoch: Some(if id == "a" { 1 } else { 2 }),
+                timestamp_label: None,
+                session_id: Some(session.into()),
+                text: text.into(),
+            });
+        }
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "Where does Alice live?", &active);
+        assert!(!diffs.is_empty());
+        assert!(diffs[0].earlier_text.contains("Austin"));
+        assert!(diffs[0].later_text.contains("Seattle"));
+    }
+}
