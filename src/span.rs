@@ -1,4 +1,4 @@
-use crate::model::{estimate_tokens, normalize_text, Record, SpanEngine};
+use crate::model::{estimate_tokens, normalize_text, FastMap, Record, SpanEngine};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug)]
@@ -349,6 +349,53 @@ fn extract_one(
     })
 }
 
+type RenderGroupKey = (String, Option<String>);
+
+fn anchor_group_key(engine: &SpanEngine, anchor: &SpanAnchor) -> RenderGroupKey {
+    engine
+        .record(anchor.record_index)
+        .map(|record| (record.source.clone(), record.session_id.clone()))
+        .unwrap_or_default()
+}
+
+fn render_header_overhead(engine: &SpanEngine, record_index: usize) -> usize {
+    engine
+        .record(record_index)
+        .map(|record| {
+            estimate_tokens(&record.source)
+                + record
+                    .timestamp_label
+                    .as_deref()
+                    .map(estimate_tokens)
+                    .unwrap_or(0)
+                + 5
+        })
+        .unwrap_or(8)
+}
+
+fn render_item_overhead(budget_tokens: usize) -> usize {
+    if budget_tokens <= 800 {
+        2
+    } else {
+        8
+    }
+}
+
+fn fixed_render_overhead(
+    engine: &SpanEngine,
+    anchor: &SpanAnchor,
+    group_key: &RenderGroupKey,
+    group_tokens: &FastMap<RenderGroupKey, f64>,
+    budget_tokens: usize,
+) -> usize {
+    render_item_overhead(budget_tokens)
+        + if group_tokens.contains_key(group_key) {
+            0
+        } else {
+            render_header_overhead(engine, anchor.record_index)
+        }
+}
+
 pub fn extract_spans(
     engine: &SpanEngine,
     anchors: &[SpanAnchor],
@@ -392,14 +439,7 @@ pub fn extract_spans(
         return Vec::new();
     }
 
-    fn overhead(engine: &SpanEngine, record_index: usize) -> usize {
-        engine
-            .record(record_index)
-            .map(|record| estimate_tokens(&record.source) + 12)
-            .unwrap_or(14)
-    }
-
-    let compact_body = if budget_tokens <= 800 { 6 } else { 96 };
+    let compact_body = if budget_tokens <= 800 { 10 } else { 96 };
     let expanded_body = if budget_tokens <= 800 { 40 } else { 256 };
     let body_for_anchor = |anchor: &SpanAnchor| -> usize {
         let nonascii_copy = engine
@@ -416,7 +456,7 @@ pub fn extract_spans(
         if budget_tokens <= 800 && nonascii_copy {
             24
         } else if budget_tokens <= 800 && long_record {
-            16
+            12
         } else {
             compact_body
         }
@@ -425,6 +465,11 @@ pub fn extract_spans(
     let mut remaining = budget_tokens.saturating_mul(92) / 100;
     let mut used = vec![false; unique.len()];
     let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize)> = Vec::new();
+    let group_keys: Vec<RenderGroupKey> = unique
+        .iter()
+        .map(|anchor| anchor_group_key(engine, anchor))
+        .collect();
+    let mut group_tokens: FastMap<RenderGroupKey, f64> = FastMap::default();
 
     loop {
         let mut best: Option<(usize, f64)> = None;
@@ -432,11 +477,20 @@ pub fn extract_spans(
             if used[index] {
                 continue;
             }
-            let cost = overhead(engine, anchor.record_index) + body_for_anchor(anchor);
+            let cost = fixed_render_overhead(
+                engine,
+                anchor,
+                &group_keys[index],
+                &group_tokens,
+                budget_tokens,
+            ) + body_for_anchor(anchor);
             if cost > remaining {
                 continue;
             }
-            let priority = anchor.score / (cost as f64).powf(gamma);
+            let source_tokens = group_tokens.get(&group_keys[index]).copied().unwrap_or(0.0);
+            let saturation_scale = (0.22 * budget_tokens as f64).max(90.0);
+            let saturation = 1.0 / (1.0 + (source_tokens / saturation_scale).powf(1.35));
+            let priority = anchor.score * saturation / (cost as f64).powf(gamma);
             let replace = best.is_none_or(|(best_index, best_priority)| {
                 priority > best_priority
                     || (priority == best_priority
@@ -449,7 +503,13 @@ pub fn extract_spans(
         let Some((index, _)) = best else { break };
         used[index] = true;
         let anchor = unique[index];
-        let fixed = overhead(engine, anchor.record_index);
+        let fixed = fixed_render_overhead(
+            engine,
+            &anchor,
+            &group_keys[index],
+            &group_tokens,
+            budget_tokens,
+        );
         if remaining <= fixed + 3 {
             break;
         }
@@ -467,12 +527,14 @@ pub fn extract_spans(
         }) {
             continue;
         }
-        let cost = estimate_tokens(&span.text) + fixed;
+        let text_tokens = estimate_tokens(&span.text);
+        let cost = text_tokens + fixed;
         if cost <= remaining {
             remaining -= cost;
+            *group_tokens.entry(group_keys[index].clone()).or_insert(0.0) += text_tokens as f64;
             chosen.push((anchor, span, allocation));
         }
-        if remaining <= fixed + 5 {
+        if remaining <= render_item_overhead(budget_tokens) + 5 {
             break;
         }
     }
@@ -501,7 +563,7 @@ pub fn extract_spans(
             if allocation >= expanded_body {
                 continue;
             }
-            let fixed = overhead(engine, anchor.record_index);
+            let fixed = render_item_overhead(budget_tokens);
             let target = expanded_body.min(allocation + remaining / (2 - pass));
             if target <= allocation {
                 continue;
@@ -522,13 +584,40 @@ pub fn extract_spans(
     }
 
     let mut spans: Vec<_> = chosen.into_iter().map(|(_, span, _)| span).collect();
+    sort_spans_for_render(&mut spans);
+    spans
+}
+
+fn extracted_group_key(span: &ExtractedSpan) -> (String, Option<String>) {
+    (span.source.clone(), span.session_id.clone())
+}
+
+/// Order spans exactly as they will be rendered: strongest session/source
+/// groups first, with every same-group span contiguous inside that group.
+pub fn sort_spans_for_render(spans: &mut [ExtractedSpan]) {
+    let mut group_scores: std::collections::BTreeMap<(String, Option<String>), f64> =
+        std::collections::BTreeMap::new();
+    for span in spans.iter() {
+        let key = extracted_group_key(span);
+        group_scores
+            .entry(key)
+            .and_modify(|score| *score = score.max(span.score))
+            .or_insert(span.score);
+    }
     spans.sort_by(|a, b| {
+        let key_a = extracted_group_key(a);
+        let key_b = extracted_group_key(b);
+        if key_a != key_b {
+            let group_a = group_scores.get(&key_a).copied().unwrap_or(0.0);
+            let group_b = group_scores.get(&key_b).copied().unwrap_or(0.0);
+            return group_b.total_cmp(&group_a).then_with(|| key_a.cmp(&key_b));
+        }
         b.score
             .total_cmp(&a.score)
             .then(a.record_id.cmp(&b.record_id))
             .then(a.byte_start.cmp(&b.byte_start))
+            .then(a.byte_end.cmp(&b.byte_end))
     });
-    spans
 }
 
 #[cfg(test)]
