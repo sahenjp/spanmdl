@@ -58,7 +58,8 @@ All numbers below are measured on verified release builds. Engine memory is the 
 50 mixed Rust, Python, and Japanese Markdown files, 613 KB total.
 
 - 12/12 PASS
-- query p50 latency: 4.70 ms
+- query p50 latency: 4.875 ms
+- indexing time: 89.523 ms
 - estimated engine memory: 9.63 MiB
 
 ### Bilingual and state-diff suite
@@ -81,9 +82,9 @@ EN/JA/TOML prefix-fork diffs, duplicate suppression, and incremental-append-equa
 | Metric | @4500 | @500 |
 | --- | --- | --- |
 | Strict TURN | 0.731 | 0.690 |
-| query p50 latency | 2.27 ms | 0.97 ms |
+| query p50 latency | 2.374 ms | 1.013 ms |
 
-`SH` 0.908, Session 0.973 at @4500. Engine memory 1.17 MiB.
+`SH` 0.908, Session 0.973 at @4500. Index latency p50/p95 was 11.435/13.651 ms. Engine memory p50/p95 was 1.17/1.31 MiB.
 
 ### LongMemEval-S
 
@@ -92,9 +93,9 @@ EN/JA/TOML prefix-fork diffs, duplicate suppression, and incremental-append-equa
 | Metric | @4500 | @500 |
 | --- | --- | --- |
 | Strict TURN | 0.777 | 0.576 |
-| query p50 latency | 5.73 ms | 1.62 ms |
+| query p50 latency | 5.650 ms | 1.569 ms |
 
-At @4500: Mean 0.846, SSA 1.000, SSU 0.984, KU 0.903. Engine memory 5.42 MiB.
+At @4500: Mean 0.846, SSA 1.000, SSU 0.984, KU 0.903. Index latency p50/p95 was 60.985/65.851 ms. Engine memory p50/p95 was 5.42/5.70 MiB.
 
 ### LongMemEval-M
 
@@ -103,15 +104,15 @@ First 100 questions, median 476 sessions per question, streaming ingestion.
 | Metric | @4500 | @500 |
 | --- | --- | --- |
 | Strict TURN | 0.820 | 0.690 |
-| query p50 latency | 7.03 ms | 2.28 ms |
+| query p50 latency | 7.334 ms | 2.335 ms |
 
-Maximum engine memory 48.79 MiB, process peak RSS 70.86 MiB.
+Index latency p50/p95 was 670.212/761.722 ms. Engine memory p50/p95/max was 43.36/45.65/48.79 MiB. Benchmark process peak RSS was 74.45 MiB.
 
 ### Invariants across all runs
 
 - 0 budget violations
 - 100% verbatim byte-exact spans: 163,968 / 163,968
-- `cargo test --release --lib`: 23/23 passed
+- `cargo test --release --lib`: 24/24 passed
 
 ## Known limitations
 

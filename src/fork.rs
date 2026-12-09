@@ -120,7 +120,7 @@ fn distinct_state(row_a: &LineRow, row_b: &LineRow, engine: &SpanEngine) -> bool
         (Some(x), Some(y)) if x != y => return true,
         _ => {}
     }
-    a.source != b.source
+    a.source != b.source || row_a.record_index != row_b.record_index
 }
 
 pub fn detect_state_diffs(
@@ -344,6 +344,26 @@ mod tests {
         assert!(!diffs.is_empty());
         assert!(diffs[0].earlier_text.contains("replicas = 1"));
         assert!(diffs[0].later_text.contains("replicas = 2"));
+    }
+
+    #[test]
+    fn absent_timestamps_use_strict_record_order() {
+        let mut engine = SpanEngine::new();
+        for (id, text) in [("first", "replicas = 1"), ("second", "replicas = 2")] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: "same.jsonl".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: text.into(),
+            });
+        }
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "What is replicas now?", &active);
+        assert!(!diffs.is_empty());
+        assert_eq!(diffs[0].earlier_record_id, "first");
+        assert_eq!(diffs[0].later_record_id, "second");
     }
 
     #[test]
