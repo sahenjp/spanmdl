@@ -401,7 +401,7 @@ fn clip_to_uncovered(
     Some(item)
 }
 
-pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
+fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
     type SeedHit = (usize, usize, usize, usize, usize, bool);
     let mut hits_by_record: FastMap<usize, Vec<SeedHit>> = FastMap::default();
     for seed in select_query_seeds(analysis) {
@@ -590,6 +590,23 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
             });
         }
     }
+    candidates.sort_by_key(|candidate| candidate.record_index);
+    apply_pair_synergy(engine, analysis, &mut candidates);
+    candidates.sort_by(|a, b| {
+        let score_a = a.static_gain + a.pair_gain;
+        let score_b = b.static_gain + b.pair_gain;
+        score_b
+            .total_cmp(&score_a)
+            .then(a.record_index.cmp(&b.record_index))
+    });
+    candidates
+}
+
+fn apply_associative_pulses(
+    engine: &SpanEngine,
+    analysis: &QueryAnalysis,
+    mut candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
     let pulses = associative_pulses(engine, analysis);
     for (record_index, pulse) in pulses {
         if let Some(candidate) = candidates
@@ -609,8 +626,6 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
             });
         }
     }
-    candidates.sort_by_key(|candidate| candidate.record_index);
-    apply_pair_synergy(engine, analysis, &mut candidates);
     candidates.sort_by(|a, b| {
         let score_a = a.static_gain + a.associative_gain + a.pair_gain;
         let score_b = b.static_gain + b.associative_gain + b.pair_gain;
@@ -620,6 +635,11 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
     });
     candidates.truncate(256);
     candidates
+}
+
+pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
+    let direct = retrieve_direct_candidates(engine, analysis);
+    apply_associative_pulses(engine, analysis, direct)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -646,7 +666,7 @@ fn associative_pulses(
     if direct_query_bits <= 0.0 {
         return Vec::new();
     }
-    let codebook = engine.pmi_codebook();
+    let codebook = engine.ensure_pmi_codebook();
     let query_motifs = high_surprisal_motifs(&engine.model, &analysis.normalized, 8);
     let mut raw: FastMap<usize, AssociativePulse> = FastMap::default();
     for motif in query_motifs {
@@ -777,6 +797,15 @@ fn apply_pair_synergy(engine: &SpanEngine, analysis: &QueryAnalysis, candidates:
         let Some(&right) = positions.get(&right_record) else {
             continue;
         };
+        let duplicate_records = engine
+            .record(candidates[left].record_index)
+            .zip(engine.record(right_record))
+            .is_some_and(|(left_record, right_record)| {
+                left_record.normalized == right_record.normalized
+            });
+        if duplicate_records {
+            continue;
+        }
         let mut union_bits = 0.0;
         for byte in 0..high.len() {
             if masks[left][byte] || masks[right][byte] {
@@ -784,12 +813,13 @@ fn apply_pair_synergy(engine: &SpanEngine, analysis: &QueryAnalysis, candidates:
             }
         }
         let max_bits = bit_sums[left].max(bit_sums[right]);
-        let synergy = union_bits - max_bits;
-        if synergy > 1e-9 {
-            let propagated = 0.45 * synergy;
-            additions[left] += propagated;
-            additions[right] += propagated;
+        if union_bits <= max_bits + 1e-6 {
+            continue;
         }
+        let synergy = union_bits - max_bits;
+        let propagated = 0.45 * synergy;
+        additions[left] += propagated;
+        additions[right] += propagated;
     }
     for (candidate, addition) in candidates.iter_mut().zip(additions) {
         candidate.pair_gain += addition;
@@ -1280,6 +1310,37 @@ fn truncate_to_budget(rendered: &mut String, budget: usize) {
     }
 }
 
+fn weakest_render_span_position(spans: &[ExtractedSpan]) -> Option<usize> {
+    spans
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| {
+            left.score
+                .total_cmp(&right.score)
+                .then(right.record_index.cmp(&left.record_index))
+        })
+        .map(|(position, _)| position)
+}
+
+fn render_verdict(report: &AbstentionReport, budget_tokens: usize) -> String {
+    if budget_tokens <= 800 {
+        format!(
+            "[Verdict] {:?} c={:.2} cov={:.2}\n",
+            report.verdict, report.confidence, report.coverage_ratio
+        )
+    } else {
+        format!(
+            "[Verdict] {:?} c={:.3} cov={:.3} rare={:.3} bits={:.2}/{:.2}\n",
+            report.verdict,
+            report.confidence,
+            report.coverage_ratio,
+            report.rare_coverage,
+            report.explained_bits,
+            report.total_bits
+        )
+    }
+}
+
 fn compose_rendered(
     spans: &[ExtractedSpan],
     diffs: &[StateDiff],
@@ -1331,15 +1392,7 @@ fn compose_rendered(
             ));
         }
     }
-    out.push_str(&format!(
-        "[Verdict] {:?} c={:.3} cov={:.3} rare={:.3} bits={:.2}/{:.2}\n",
-        report.verdict,
-        report.confidence,
-        report.coverage_ratio,
-        report.rare_coverage,
-        report.explained_bits,
-        report.total_bits
-    ));
+    out.push_str(&render_verdict(report, budget_tokens));
     if !report.missing_spans.is_empty() {
         out.push_str("[Missing]\n");
         for span in &report.missing_spans {
@@ -1484,10 +1537,26 @@ pub struct SearchOutput {
 
 pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchOutput {
     let analysis = QueryAnalysis::new(engine, query);
-    let candidates = retrieve_candidates(engine, &analysis);
+    let mut direct_candidates = retrieve_direct_candidates(engine, &analysis);
+    let candidates = apply_associative_pulses(engine, &analysis, direct_candidates.clone());
+    direct_candidates.truncate(256);
     let direct_limit = if budget_tokens <= 800 { 64 } else { 180 };
-    let (mut anchors, residual, covered) =
-        select_anchors(engine, &analysis, &candidates, direct_limit, false);
+    // Abstention is a counterfactual exact-copy measurement. Ranking for
+    // rendering may use associative PMI pulses, but the coverage mask and
+    // explained-bit total are computed by an independent direct-only pass.
+    // When a query has no PMI pulse the two passes are identical, so keep the
+    // common hot path single-pass.
+    let has_associative_pulse = candidates
+        .iter()
+        .any(|candidate| candidate.associative_gain > 0.0);
+    let (mut anchors, residual, covered) = if has_associative_pulse {
+        let (_, residual, covered) =
+            select_anchors(engine, &analysis, &direct_candidates, direct_limit, false);
+        let (anchors, _, _) = select_anchors(engine, &analysis, &candidates, direct_limit, false);
+        (anchors, residual, covered)
+    } else {
+        select_anchors(engine, &analysis, &candidates, direct_limit, false)
+    };
 
     let bridges = bridge_strings(engine, &analysis, &anchors);
     let bridge_analyses: Vec<_> = bridges
@@ -1539,8 +1608,8 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
         .copied()
         .sum();
     let explained_bits = (initial_total - residual_total).max(0.0);
-    let forced_missing = fragmented_ascii_tokens(engine, query, &analysis, &candidates);
-    let strong_nonascii_copy = candidates.iter().any(|candidate| {
+    let forced_missing = fragmented_ascii_tokens(engine, query, &analysis, &direct_candidates);
+    let strong_nonascii_copy = direct_candidates.iter().any(|candidate| {
         candidate.matches.iter().any(|item| {
             analysis.normalized[item.query_start..item.query_end]
                 .chars()
@@ -1566,8 +1635,11 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
         strong_nonascii_copy,
     );
 
+    let verdict_tokens = estimate_tokens(&render_verdict(&report, budget_tokens));
+    let reserved_diff_tokens = if budget_tokens <= 800 { 48 } else { 90 };
+    let span_budget = budget_tokens.saturating_sub(verdict_tokens + reserved_diff_tokens);
     let span_anchors = diffused_span_anchors(engine, &anchors);
-    let spans = extract_spans(engine, &span_anchors, budget_tokens);
+    let spans = extract_spans(engine, &span_anchors, span_budget);
     let activated: HashSet<usize> = spans.iter().map(|span| span.record_index).collect();
     let state_diffs = detect_state_diffs(engine, query, &activated);
 
@@ -1578,8 +1650,13 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
     let mut rendered =
         compose_rendered(&render_spans, &render_diffs, &render_report, budget_tokens);
     while estimate_tokens(&rendered) > budget_tokens {
-        if render_spans.len() > 1 {
-            render_spans.pop();
+        if render_spans.len() <= 2 && !render_diffs.is_empty() {
+            render_diffs.pop();
+        } else if render_spans.len() > 1 {
+            let Some(drop_position) = weakest_render_span_position(&render_spans) else {
+                break;
+            };
+            render_spans.remove(drop_position);
         } else if !render_diffs.is_empty() {
             render_diffs.clear();
         } else if !render_report.missing_spans.is_empty() {
@@ -1871,6 +1948,112 @@ mod tests {
     }
 
     #[test]
+    fn pmi_recall_never_grounds_quantum_hypervisor_compound() {
+        let mut engine = SpanEngine::new();
+        for (id, session, text) in [
+            (
+                "train-a",
+                "train",
+                "zebraxylophone lattice harmonics quietly hum",
+            ),
+            ("train-b", "train", "nebulous quixotic radiator coil"),
+            (
+                "train-c",
+                "train",
+                "ordinary workshop clutter fills shelves",
+            ),
+            ("train-d", "train", "plain packing paper covers boxes"),
+            ("train-e", "train", "mundane mugs rest near towels"),
+            ("train-f", "train", "simple string ties closed cartons"),
+            (
+                "target",
+                "other",
+                "zebraxylophone reappears beside copper wire",
+            ),
+            (
+                "frag-a",
+                "frag",
+                "measurement notes mention ordinary compiler passes",
+            ),
+            ("frag-b", "frag", "labels classify ordinary compiler passes"),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: format!("memory/{session}"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some(session.into()),
+                text: text.into(),
+            });
+        }
+
+        let associative_analysis = QueryAnalysis::new(&engine, "zebraxylophone");
+        let associative_candidates = retrieve_candidates(&engine, &associative_analysis);
+        assert!(
+            associative_candidates
+                .iter()
+                .any(|candidate| candidate.record_index == 1 && candidate.associative_gain > 0.0),
+            "related corpus neighbor did not receive a PMI boost"
+        );
+        let associative = search(&engine, "zebraxylophone", 500);
+        assert!(
+            associative
+                .spans
+                .iter()
+                .any(|span| span.record_id == "train-b"),
+            "PMI-associated neighbor missing from recall: {:?}",
+            associative.spans
+        );
+
+        let invented_query = "Explain the quantum hypervisor ontology compiler";
+        let invented_analysis = QueryAnalysis::new(&engine, invented_query);
+        let invented_candidates = retrieve_candidates(&engine, &invented_analysis);
+        assert!(
+            invented_candidates
+                .iter()
+                .any(|candidate| candidate.associative_gain > 0.0),
+            "test corpus did not activate a PMI pulse for the compound query"
+        );
+        let invented = search(&engine, invented_query, 500);
+        assert!(
+            matches!(
+                invented.verdict,
+                crate::abstain::Verdict::Abstain | crate::abstain::Verdict::Partial
+            ),
+            "invented compound was over-grounded: {:?} confidence={} missing={:?}",
+            invented.verdict,
+            invented.confidence,
+            invented.missing_spans
+        );
+    }
+
+    #[test]
+    fn identical_adjacent_episode_pairs_receive_no_synergy() {
+        let mut engine = SpanEngine::new();
+        for id in ["dup0", "dup1"] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: "memory/logs".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("logs".into()),
+                text: "error NX-4411: flux capacitor calibration failed".into(),
+            });
+        }
+        let analysis = QueryAnalysis::new(&engine, "Why did error NX-4411 happen?");
+        let candidates = retrieve_candidates(&engine, &analysis);
+        for candidate in candidates
+            .iter()
+            .filter(|candidate| candidate.record_index < 2)
+        {
+            assert!(
+                candidate.pair_gain.abs() <= 1e-9,
+                "duplicate episode gained pair synergy: {candidate:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pmi_cache_invalidation_preserves_interleaved_batch_equivalence() {
         let rows = [
             (
@@ -1964,9 +2147,62 @@ mod tests {
     }
 
     #[test]
+    fn weakest_render_span_uses_score_then_larger_record_index() {
+        let mut spans = Vec::new();
+        for (record_index, score) in [(7, 9.0), (3, 2.0), (5, 2.0), (1, 12.0)] {
+            spans.push(ExtractedSpan {
+                record_index,
+                record_id: format!("r{record_index}"),
+                source: "s".into(),
+                session_id: None,
+                timestamp_epoch: None,
+                timestamp_label: None,
+                line_start: 1,
+                line_end: 1,
+                byte_start: 0,
+                byte_end: 1,
+                score,
+                bridge: false,
+                text: "x".into(),
+            });
+        }
+        assert_eq!(weakest_render_span_position(&spans), Some(2));
+        spans.remove(2);
+        assert_eq!(weakest_render_span_position(&spans), Some(1));
+    }
+
+    #[test]
+    fn duplicate_log_records_are_suppressed_from_rendered_spans() {
+        let mut engine = SpanEngine::new();
+        for id in ["dup1", "dup2", "dup3"] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: "mem".into(),
+                timestamp_epoch: Some(1),
+                timestamp_label: Some("t".into()),
+                session_id: Some(format!("d{id}")),
+                text: "error NX-4411: flux capacitor calibration failed".into(),
+            });
+        }
+        let output = search(&engine, "Why did error NX-4411 happen?", 500);
+        let distinct: HashSet<_> = output
+            .spans
+            .iter()
+            .map(|span| span.record_id.as_str())
+            .collect();
+        assert!(
+            distinct.len() <= 2,
+            "duplicate logs were not suppressed: {:?}",
+            output.spans
+        );
+    }
+
+    #[test]
     fn compact_grouped_rendering_keeps_spans_aligned_within_tight_budget() {
         let mut engine = SpanEngine::new();
         for index in 0..40 {
+            let filler = "routine dialogue preface with enough surrounding words to make a long turn evidence window "
+                .repeat(3);
             engine.append_record(RecordInput {
                 id: format!("r{index}"),
                 source: "memory/S1".into(),
@@ -1977,9 +2213,7 @@ mod tests {
                     "9 May 2023".into()
                 }),
                 session_id: Some("S1".into()),
-                text: format!(
-                    "routine preface xqzebra{index:02}qvortex with enough surrounding words to make a compact evidence window"
-                ),
+                text: format!("{filler} xqzebra{index:02}qvortex {filler}"),
             });
         }
         let query = (0..40)

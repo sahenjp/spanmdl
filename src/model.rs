@@ -71,6 +71,9 @@ pub struct Record {
     /// Original-byte offsets of line starts.
     pub line_starts: Vec<usize>,
     pub(crate) line_density_cache: Mutex<Option<(u64, Arc<Vec<f64>>)>>,
+    /// Bounded high-surprisal motif byte ranges captured while the record was
+    /// already being scanned for seed indexing.
+    pub(crate) pmi_motifs: Vec<(u32, u32)>,
 }
 
 impl Record {
@@ -513,6 +516,145 @@ pub(crate) fn high_surprisal_motifs(
     selected
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PmiMotifCandidate {
+    start: usize,
+    end: usize,
+    bits_per_byte: f64,
+    total_bits: f64,
+}
+
+fn push_pmi_window(
+    candidates: &mut Vec<PmiMotifCandidate>,
+    positions: &[usize],
+    prefix_bits: &[f32],
+    first: usize,
+    last: usize,
+) {
+    if first >= last || last >= positions.len() {
+        return;
+    }
+    let start = positions[first];
+    let end = positions[last];
+    if end <= start {
+        return;
+    }
+    let total_bits = f64::from(prefix_bits[last] - prefix_bits[first]);
+    candidates.push(PmiMotifCandidate {
+        start,
+        end,
+        bits_per_byte: total_bits / (end - start) as f64,
+        total_bits,
+    });
+}
+
+/// Extract a bounded set of high-surprisal motif byte ranges in one scan of
+/// the record. Long runs are represented by a constant number of edge/middle
+/// windows rather than every overlapping substring, keeping indexing linear
+/// and avoiding duplicate string materialization in the PMI builder.
+fn pmi_motif_ranges(normalized: &str, bits: &[f32], limit: usize) -> Vec<(u32, u32)> {
+    if normalized.is_empty() || limit == 0 || bits.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = normalized.char_indices().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut positions: Vec<usize> = chars.iter().map(|(index, _)| *index).collect();
+    positions.push(normalized.len());
+    let mut prefix_bits = vec![0.0f32; chars.len() + 1];
+    for (index, bit) in bits.iter().copied().take(chars.len()).enumerate() {
+        prefix_bits[index + 1] = prefix_bits[index] + bit;
+    }
+
+    let mut candidates = Vec::new();
+    let mut run_start: Option<usize> = None;
+    for index in 0..=chars.len() {
+        let token_char = index < chars.len() && motif_char(chars[index].1);
+        if token_char && run_start.is_none() {
+            run_start = Some(index);
+        }
+        if run_start.is_none() || (token_char && index != chars.len()) {
+            continue;
+        }
+        let first = run_start.take().unwrap();
+        let length = index - first;
+        let nonascii = chars[first..index].iter().any(|(_, c)| !c.is_ascii());
+        if nonascii {
+            if (2..=12).contains(&length) {
+                push_pmi_window(&mut candidates, &positions, &prefix_bits, first, index);
+            } else if length > 12 {
+                for width in [4usize, 6, 8, 12] {
+                    if length < width {
+                        continue;
+                    }
+                    let max_offset = length - width;
+                    for offset in [0usize, max_offset / 2, max_offset] {
+                        push_pmi_window(
+                            &mut candidates,
+                            &positions,
+                            &prefix_bits,
+                            first + offset,
+                            first + offset + width,
+                        );
+                    }
+                }
+            }
+        } else if length >= 4 {
+            if length <= 24 {
+                push_pmi_window(&mut candidates, &positions, &prefix_bits, first, index);
+            } else {
+                push_pmi_window(&mut candidates, &positions, &prefix_bits, first, index);
+                for width in [8usize, 12, 16, 24] {
+                    if length < width {
+                        continue;
+                    }
+                    let max_offset = length - width;
+                    for offset in [0usize, max_offset / 2, max_offset] {
+                        push_pmi_window(
+                            &mut candidates,
+                            &positions,
+                            &prefix_bits,
+                            first + offset,
+                            first + offset + width,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.bits_per_byte
+            .total_cmp(&a.bits_per_byte)
+            .then(b.total_bits.total_cmp(&a.total_bits))
+            .then(a.start.cmp(&b.start))
+            .then(a.end.cmp(&b.end))
+    });
+    let mut selected: Vec<(u32, u32)> = Vec::new();
+    for candidate in candidates {
+        if selected.iter().any(|&(start, end)| {
+            let start = start as usize;
+            let end = end as usize;
+            start == candidate.start && end == candidate.end
+        }) {
+            continue;
+        }
+        if selected.iter().any(|&(start, end)| {
+            let start = start as usize;
+            let end = end as usize;
+            start < candidate.end && candidate.start < end
+        }) {
+            continue;
+        }
+        selected.push((candidate.start as u32, candidate.end as u32));
+        if selected.len() == limit {
+            break;
+        }
+    }
+    selected
+}
+
 const PMI_VOCAB_CAP: usize = 16384;
 const PMI_PAIR_CAP: usize = 32768;
 const PMI_POSTING_CAP: usize = 131_072;
@@ -614,9 +756,17 @@ impl SpanEngine {
             self.model.push_record_boundary();
         }
         let record_id = self.records.len();
-        self.index_seeds(record_id, &normalized.text, 0);
+        let text_bits = self.model.bits_for_normalized(&normalized.text);
+        let pmi_motifs = pmi_motif_ranges(&normalized.text, &text_bits, 8);
+        self.index_seeds(record_id, &normalized.text, 0, &text_bits);
         if let Some(timestamp) = &normalized_timestamp {
-            self.index_seeds(record_id, timestamp, TIMESTAMP_POSITION_FLAG);
+            let timestamp_bits = self.model.bits_for_normalized(timestamp);
+            self.index_seeds(
+                record_id,
+                timestamp,
+                TIMESTAMP_POSITION_FLAG,
+                &timestamp_bits,
+            );
         }
 
         let mut line_starts = vec![0];
@@ -637,6 +787,7 @@ impl SpanEngine {
             offset_map: normalized.offset_map,
             line_starts,
             line_density_cache: Mutex::new(None),
+            pmi_motifs,
         });
         record_id
     }
@@ -651,8 +802,13 @@ impl SpanEngine {
             .collect()
     }
 
-    fn index_seeds(&mut self, record_id: usize, normalized: &str, position_flag: u32) {
-        let bits = self.model.bits_for_normalized(normalized);
+    fn index_seeds(
+        &mut self,
+        record_id: usize,
+        normalized: &str,
+        position_flag: u32,
+        bits: &[f32],
+    ) {
         let metadata = position_flag != 0;
         let mut window: VecDeque<(usize, char, f32)> = VecDeque::with_capacity(4);
         for (char_index, (position, c)) in normalized.char_indices().enumerate() {
@@ -725,11 +881,18 @@ impl SpanEngine {
         let mut by_record: Vec<Vec<u32>> = Vec::new();
         let mut posting_total = 0usize;
         for (record_index, record) in self.records.iter().enumerate() {
-            let mut ids_in_record: Vec<u32> = Vec::new();
-            for motif in high_surprisal_motifs(&self.model, &record.normalized, 8) {
-                let hash = motif_hash(&motif.text);
+            let mut ids_in_record: Vec<u32> = Vec::with_capacity(record.pmi_motifs.len());
+            for &(start, end) in &record.pmi_motifs {
+                let Some(motif) = record
+                    .normalized
+                    .get(start as usize..end as usize)
+                    .filter(|motif| !motif.is_empty())
+                else {
+                    continue;
+                };
+                let hash = motif_hash(motif);
                 let id = match codebook.ids.get(&hash) {
-                    Some(&id) if codebook.motif_text(id) == motif.text => id,
+                    Some(&id) if codebook.motif_text(id) == motif => id,
                     Some(_) => continue,
                     None => {
                         if codebook.ids.len() >= PMI_VOCAB_CAP {
@@ -737,7 +900,7 @@ impl SpanEngine {
                         }
                         let id = codebook.motifs.len() as u32;
                         codebook.ids.insert(hash, id);
-                        codebook.motifs.push(motif.text.clone());
+                        codebook.motifs.push(motif.to_owned());
                         codebook.postings.push(Vec::new());
                         df.push(0);
                         id
@@ -756,7 +919,7 @@ impl SpanEngine {
             by_record.push(ids_in_record);
         }
 
-        let mut cooc: FastMap<(u32, u32), u32> = FastMap::default();
+        let mut cooc: FastMap<u64, u32> = FastMap::default();
         let mut episode_pairs = 0u64;
         for left in 0..self.records.len() {
             for distance in 1usize..=2 {
@@ -773,7 +936,8 @@ impl SpanEngine {
                         if u == v {
                             continue;
                         }
-                        let key = if u < v { (u, v) } else { (v, u) };
+                        let (low, high) = if u < v { (u, v) } else { (v, u) };
+                        let key = (u64::from(low) << 32) | u64::from(high);
                         if cooc.len() >= PMI_PAIR_CAP && !cooc.contains_key(&key) {
                             continue;
                         }
@@ -785,7 +949,9 @@ impl SpanEngine {
 
         let mut neighbor_lists: Vec<Vec<(u32, f64)>> = vec![Vec::new(); codebook.motifs.len()];
         if episode_pairs > 0 {
-            for ((u, v), count) in cooc {
+            for (key, count) in cooc {
+                let u = (key >> 32) as u32;
+                let v = key as u32;
                 let numerator = count as f64 * episode_pairs as f64;
                 let denominator = df[u as usize] as f64 * df[v as usize] as f64 + 1.0;
                 let pmi = (numerator / denominator).log2().max(0.0);
@@ -807,7 +973,14 @@ impl SpanEngine {
         codebook
     }
 
-    pub(crate) fn pmi_codebook(&self) -> Arc<PmiCodebook> {
+    /// Eagerly finish all lazy corpus-level preparation. Benchmarks call this
+    /// at the indexing/query boundary; interactive callers may still rely on
+    /// the lazy path inside search.
+    pub fn prepare(&self) {
+        let _ = self.ensure_pmi_codebook();
+    }
+
+    pub(crate) fn ensure_pmi_codebook(&self) -> Arc<PmiCodebook> {
         let version = self.model_version();
         let mut cache = self
             .pmi_cache
@@ -859,6 +1032,7 @@ impl SpanEngine {
                         .unwrap_or(0)
                     + record.id.len()
                     + record.source.len()
+                    + record.pmi_motifs.len() * 8
             })
             .sum();
         let pmi_bytes = self
@@ -992,7 +1166,7 @@ mod tests {
                 ),
             });
         }
-        let codebook = engine.pmi_codebook();
+        let codebook = engine.ensure_pmi_codebook();
         assert!(
             codebook.estimated_bytes() < 5 * 1024 * 1024,
             "PMI codebook estimate {} bytes",

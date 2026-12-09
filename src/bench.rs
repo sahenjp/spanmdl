@@ -336,6 +336,7 @@ fn locomo(path: &Path) -> BenchResult<()> {
                 });
             }
         }
+        engine.prepare();
         index.observe(&engine, started);
         for qa in row.qa {
             let evidence: HashSet<String> = qa
@@ -422,6 +423,7 @@ fn longmemeval(path: &Path, label: &str, limit: Option<usize>) -> BenchResult<()
                 });
             }
         }
+        engine.prepare();
         index.observe(&engine, started);
         let sessions: HashSet<String> = row.answer_session_ids.into_iter().collect();
         let category = match row.question_type.as_str() {
@@ -452,6 +454,7 @@ fn codebase(code_dir: &Path) -> BenchResult<()> {
         &[code_dir.to_path_buf()],
         &["data", "results", "models", "site", ".pytest_cache"],
     )?;
+    engine.prepare();
     let index_ms = elapsed_ms(started);
     println!(
         "indexed files={} records={} bytes={} skipped={} index_ms={:.3} memory_estimate_mib={:.2}",
@@ -644,6 +647,8 @@ fn synthetic_suite() -> BenchResult<()> {
         engine.append_record(input);
     }
     batch_engine.append_batch(records);
+    engine.prepare();
+    batch_engine.prepare();
 
     let mut checks: Vec<(bool, &str)> = Vec::new();
     let en = search(&engine, "Where does Alice live now?", 500);
@@ -768,6 +773,7 @@ fn abstention(data_dir: &Path) -> BenchResult<()> {
             text: text.into(),
         });
     }
+    engine.prepare();
     let mut labels = Vec::new();
     let mut scores = Vec::new();
     let mut correct = 0usize;
@@ -821,6 +827,7 @@ fn abstention(data_dir: &Path) -> BenchResult<()> {
                     });
                 }
             }
+            engine.prepare();
             let positive = search(&engine, &row.question, 500);
             let positive_correct = positive.verdict != Verdict::Abstain;
             correct += usize::from(positive_correct);

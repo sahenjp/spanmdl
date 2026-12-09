@@ -414,6 +414,16 @@ pub fn extract_spans(
         if anchor.score <= 0.0 {
             continue;
         }
+        if engine.record(anchor.record_index).is_some_and(|record| {
+            unique.iter().any(|old| {
+                old.record_index != anchor.record_index
+                    && engine
+                        .record(old.record_index)
+                        .is_some_and(|old_record| old_record.normalized == record.normalized)
+            })
+        }) {
+            continue;
+        }
         let any_focus = anchor.normalized_start == 0 && anchor.normalized_end <= 1;
         let existing = unique.iter().position(|old| {
             old.record_index == anchor.record_index
@@ -441,6 +451,7 @@ pub fn extract_spans(
 
     let compact_body = if budget_tokens <= 800 { 10 } else { 96 };
     let expanded_body = if budget_tokens <= 800 { 40 } else { 256 };
+    let many_anchors = unique.len() >= 12;
     let body_for_anchor = |anchor: &SpanAnchor| -> usize {
         let nonascii_copy = engine
             .record(anchor.record_index)
@@ -450,11 +461,16 @@ pub fn extract_spans(
                     .get(anchor.normalized_start..anchor.normalized_end)
             })
             .is_some_and(|text| !text.is_ascii());
-        let long_record = engine
+        let record_len = engine
             .record(anchor.record_index)
-            .is_some_and(|record| record.text.len() > 512);
+            .map(|record| record.text.len())
+            .unwrap_or(0);
+        let long_dialogue_turn = budget_tokens <= 800 && many_anchors && record_len > 256;
+        let long_record = record_len > 512;
         if budget_tokens <= 800 && nonascii_copy {
             24
+        } else if long_dialogue_turn {
+            8
         } else if budget_tokens <= 800 && long_record {
             12
         } else {
@@ -462,7 +478,7 @@ pub fn extract_spans(
         }
     };
     let gamma = 0.45f64;
-    let mut remaining = budget_tokens.saturating_mul(92) / 100;
+    let mut remaining = budget_tokens;
     let mut used = vec![false; unique.len()];
     let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize)> = Vec::new();
     let group_keys: Vec<RenderGroupKey> = unique
@@ -542,7 +558,12 @@ pub fn extract_spans(
     // Spend leftover budget where the greedy compression order says it is most
     // valuable: widen already-selected contiguous line/sentence windows. This
     // uses the residual budget instead of imposing an artificial span-count cap.
+    let tight_budget = budget_tokens <= 800;
+    let tight_widened_cap = if chosen.len() <= 6 { expanded_body } else { 24 };
     for pass in 0..2 {
+        if tight_budget && remaining < 40 {
+            break;
+        }
         let mut grew = false;
         let order: Vec<usize> = {
             let mut order: Vec<_> = (0..chosen.len()).collect();
@@ -556,15 +577,21 @@ pub fn extract_spans(
             order
         };
         for position in order {
-            if remaining < 8 {
+            let minimum_remaining = if tight_budget { 40 } else { 8 };
+            if remaining < minimum_remaining {
                 break;
             }
             let (anchor, old_span, allocation) = chosen[position].clone();
-            if allocation >= expanded_body {
+            let widened_cap = if tight_budget {
+                tight_widened_cap
+            } else {
+                expanded_body
+            };
+            if allocation >= widened_cap {
                 continue;
             }
             let fixed = render_item_overhead(budget_tokens);
-            let target = expanded_body.min(allocation + remaining / (2 - pass));
+            let target = widened_cap.min(allocation + remaining / (2 - pass));
             if target <= allocation {
                 continue;
             }
