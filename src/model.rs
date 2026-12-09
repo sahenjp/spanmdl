@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 /// Dependency-free deterministic hasher used only for in-memory tables.
 #[derive(Default)]
@@ -68,6 +69,7 @@ pub struct Record {
     pub offset_map: Vec<(usize, usize)>,
     /// Original-byte offsets of line starts.
     pub line_starts: Vec<usize>,
+    pub(crate) line_density_cache: OnceLock<Vec<f64>>,
 }
 
 impl Record {
@@ -239,10 +241,10 @@ impl ContextModel {
             if denominator == 0 {
                 continue;
             }
-            let mut extended = Vec::with_capacity(order + 1);
-            extended.extend_from_slice(ctx);
-            extended.push(c);
-            let numerator = self.count(&extended);
+            let mut extended = [char::MAX; 4];
+            extended[..order].copy_from_slice(ctx);
+            extended[order] = c;
+            let numerator = self.count(&extended[..order + 1]);
             return (numerator as f64 + 0.5) / (denominator as f64 + 0.5 * vocabulary);
         }
         let numerator = self.count(&[c]);
@@ -335,11 +337,6 @@ pub(crate) fn seed_key(scale: u8, chars: &[char]) -> u64 {
     mix64(hash)
 }
 
-fn sample_position(record: usize, position: usize) -> bool {
-    let x = mix64((record as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ position as u64);
-    x & 3 == 0
-}
-
 #[derive(Debug, Default)]
 pub struct SpanEngine {
     pub records: Vec<Record>,
@@ -375,6 +372,7 @@ impl SpanEngine {
             normalized: normalized.text,
             offset_map: normalized.offset_map,
             line_starts,
+            line_density_cache: OnceLock::new(),
         });
         record_id
     }
@@ -403,7 +401,7 @@ impl SpanEngine {
                     window.iter().rev().take(2).rev().copied().collect();
                 if pair.len() == 2 && (pair[0].1 as u32 > 0x7f || pair[1].1 as u32 > 0x7f) {
                     let mean_bits = (pair[0].2 + pair[1].2) * 0.5;
-                    if mean_bits >= 3.15 || sample_position(record_id, pair[0].0) {
+                    if mean_bits >= 3.15 || (mean_bits >= 2.30 && pair[0].0.is_multiple_of(2)) {
                         let key = seed_key(2, &[pair[0].1, pair[1].1]);
                         self.seeds.insert(key, record_id as u32, pair[0].0 as u32);
                     }
@@ -416,10 +414,26 @@ impl SpanEngine {
                     .all(|&(_, c, _)| c.is_ascii() && !c.is_ascii_whitespace() && c != char::MAX)
                 {
                     let mean_bits = (triple[0].2 + triple[1].2 + triple[2].2) / 3.0;
-                    if mean_bits >= 3.35 || sample_position(record_id, triple[0].0) {
+                    if mean_bits >= 3.35 || (mean_bits >= 2.45 && triple[0].0.is_multiple_of(4)) {
                         let key = seed_key(3, &[triple[0].1, triple[1].1, triple[2].1]);
                         self.seeds.insert(key, record_id as u32, triple[0].0 as u32);
                     }
+                }
+            }
+        }
+
+        let chars: Vec<(usize, char)> = normalized.char_indices().collect();
+        for token in chars.split(|(_, c)| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) && *c != char::MAX
+        }) {
+            if token.len() >= 5
+                && token
+                    .iter()
+                    .all(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                for triple in [&token[..3], &token[token.len() - 3..]] {
+                    let key = seed_key(3, &[triple[0].1, triple[1].1, triple[2].1]);
+                    self.seeds.insert(key, record_id as u32, triple[0].0 as u32);
                 }
             }
         }

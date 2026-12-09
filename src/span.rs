@@ -46,16 +46,29 @@ fn line_bounds(record: &Record, line: usize) -> (usize, usize) {
     (start, end)
 }
 
+fn line_densities<'a>(engine: &'a SpanEngine, record: &'a Record) -> &'a Vec<f64> {
+    record.line_density_cache.get_or_init(|| {
+        (0..record.line_starts.len())
+            .map(|line| {
+                let (start, end) = line_bounds(record, line);
+                let text = &record.text[start..end];
+                if text.trim().is_empty() {
+                    return 0.0;
+                }
+                let normalized = normalize_text(text);
+                let bits = engine.model.bits_for_normalized(&normalized.text);
+                let sum: f32 = bits.iter().sum();
+                f64::from(sum) / text.len().max(1) as f64
+            })
+            .collect()
+    })
+}
+
 fn line_density(engine: &SpanEngine, record: &Record, line: usize) -> f64 {
-    let (start, end) = line_bounds(record, line);
-    let text = &record.text[start..end];
-    if text.trim().is_empty() {
-        return 0.0;
-    }
-    let normalized = normalize_text(text);
-    let bits = engine.model.bits_for_normalized(&normalized.text);
-    let sum: f32 = bits.iter().sum();
-    f64::from(sum) / text.len().max(1) as f64
+    line_densities(engine, record)
+        .get(line)
+        .copied()
+        .unwrap_or(0.0)
 }
 
 fn char_floor(text: &str, mut byte: usize) -> usize {
@@ -78,7 +91,8 @@ fn bounded_sentence_window(
     text: &str,
     start: usize,
     end: usize,
-    focus: usize,
+    focus_start: usize,
+    focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
     if estimate_tokens(&text[start..end]) <= token_budget {
@@ -99,7 +113,7 @@ fn bounded_sentence_window(
     }
     let mut edge_index = 0;
     for (index, pair) in edges.windows(2).enumerate() {
-        if focus >= pair[0] && focus < pair[1] {
+        if focus_start >= pair[0] && focus_start < pair[1] {
             edge_index = index;
             break;
         }
@@ -130,21 +144,43 @@ fn bounded_sentence_window(
     let mut best_start = edges[left];
     let mut best_end = edges[right];
     if best_start >= best_end || estimate_tokens(&text[best_start..best_end]) > token_budget {
-        let width_bytes = token_budget.saturating_mul(4).max(24);
-        let mut raw_start = focus.saturating_sub(width_bytes / 2);
-        let raw_end = (raw_start + width_bytes).min(text.len());
+        let match_width = focus_end.saturating_sub(focus_start).max(1);
+        let width_bytes = token_budget.saturating_mul(2).max(match_width + 2);
+        let center = (focus_start + focus_end) / 2;
+        let mut raw_start = center.saturating_sub(width_bytes / 2);
+        let mut raw_end = (raw_start + width_bytes).min(text.len());
         raw_start = raw_end.saturating_sub(width_bytes);
+        if raw_start > focus_start {
+            raw_end = (raw_end + (raw_start - focus_start)).min(text.len());
+            raw_start = focus_start;
+        }
+        if raw_end < focus_end {
+            let shift = focus_end - raw_end;
+            raw_start = raw_start.saturating_sub(shift);
+            raw_end = focus_end;
+        }
         best_start = char_floor(text, raw_start.max(start));
         best_end = char_ceil(text, raw_end.min(end));
+        if best_start > focus_start || best_end < focus_end {
+            best_start = focus_start;
+            best_end = focus_end;
+        }
         while best_end > best_start + 1
             && estimate_tokens(&text[best_start..best_end]) > token_budget
         {
             let excess = estimate_tokens(&text[best_start..best_end]) - token_budget;
-            let trim = (excess * 4).max(1);
-            if focus - best_start > best_end - focus {
-                best_start = char_ceil(text, (best_start + trim).min(focus));
+            let trim = (excess * 2).max(1);
+            let left_slack = focus_start.saturating_sub(best_start);
+            let right_slack = best_end.saturating_sub(focus_end);
+            if left_slack == 0 && right_slack == 0 {
+                break;
+            }
+            if left_slack >= right_slack {
+                let amount = trim.min(left_slack).max(1);
+                best_start = char_ceil(text, (best_start + amount).min(focus_start));
             } else {
-                best_end = char_floor(text, best_end.saturating_sub(trim).max(focus + 1));
+                let amount = trim.min(right_slack).max(1);
+                best_end = char_floor(text, best_end.saturating_sub(amount).max(focus_end));
             }
         }
     }
@@ -166,7 +202,6 @@ fn extract_one(
             anchor.normalized_start.min(record.text.len()),
             anchor.normalized_end.min(record.text.len()),
         ));
-    let focus = original_start.min(record.text.len());
     let start_line = line_index_at(record, original_start);
     let end_line = line_index_at(record, original_end.saturating_sub(1).max(original_start));
     let mut left = start_line;
@@ -200,8 +235,14 @@ fn extract_one(
     if estimate_tokens(&record.text[byte_start..byte_end]) > token_budget {
         let outer_start = byte_start;
         let outer_end = byte_end;
-        let fitted =
-            bounded_sentence_window(&record.text, outer_start, outer_end, focus, token_budget);
+        let fitted = bounded_sentence_window(
+            &record.text,
+            outer_start,
+            outer_end,
+            original_start,
+            original_end,
+            token_budget,
+        );
         byte_start = fitted.0;
         byte_end = fitted.1;
     }
@@ -239,55 +280,165 @@ pub fn extract_spans(
     anchors: &[SpanAnchor],
     budget_tokens: usize,
 ) -> Vec<ExtractedSpan> {
-    let mut usable = budget_tokens.saturating_mul(82) / 100;
-    let mut spans = Vec::new();
-    let cap = if budget_tokens <= 800 { 120 } else { 420 };
-    let total = anchors.len().max(1);
-    for (index, anchor) in anchors.iter().copied().take(12).enumerate() {
-        let remaining_slots = (total - index).max(1);
-        let allocation = (usable / remaining_slots).min(cap).max(24);
-        if let Some(span) = extract_one(engine, anchor, allocation) {
-            let cost = estimate_tokens(&span.text) + 14;
-            if cost <= usable || spans.is_empty() {
-                usable = usable.saturating_sub(cost);
-                spans.push(span);
+    if budget_tokens == 0 || anchors.is_empty() {
+        return Vec::new();
+    }
+
+    // Keep the strongest focus for each record. Several direct, bridge, and
+    // neighborhood anchors can point at the same turn/file; their evidence is
+    // unioned here rather than spending budget on duplicate excerpts.
+    let mut unique: Vec<SpanAnchor> = Vec::new();
+    for anchor in anchors {
+        if anchor.score <= 0.0 {
+            continue;
+        }
+        if let Some(old) = unique
+            .iter_mut()
+            .find(|old| old.record_index == anchor.record_index)
+        {
+            if anchor.score > old.score
+                || (anchor.score == old.score && anchor.normalized_start < old.normalized_start)
+            {
+                *old = *anchor;
             }
+        } else {
+            unique.push(*anchor);
+        }
+    }
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    fn overhead(engine: &SpanEngine, record_index: usize) -> usize {
+        engine
+            .record(record_index)
+            .map(|record| estimate_tokens(&record.source) + 12)
+            .unwrap_or(14)
+    }
+
+    let compact_body = if budget_tokens <= 800 { 6 } else { 96 };
+    let expanded_body = if budget_tokens <= 800 { 40 } else { 256 };
+    let body_for_anchor = |anchor: &SpanAnchor| -> usize {
+        let nonascii_copy = engine
+            .record(anchor.record_index)
+            .and_then(|record| {
+                record
+                    .normalized
+                    .get(anchor.normalized_start..anchor.normalized_end)
+            })
+            .is_some_and(|text| !text.is_ascii());
+        let long_record = engine
+            .record(anchor.record_index)
+            .is_some_and(|record| record.text.len() > 512);
+        if budget_tokens <= 800 && nonascii_copy {
+            24
+        } else if budget_tokens <= 800 && long_record {
+            16
+        } else {
+            compact_body
+        }
+    };
+    let gamma = 0.45f64;
+    let mut remaining = budget_tokens.saturating_mul(92) / 100;
+    let mut used = vec![false; unique.len()];
+    let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize)> = Vec::new();
+
+    loop {
+        let mut best: Option<(usize, f64)> = None;
+        for (index, anchor) in unique.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            let cost = overhead(engine, anchor.record_index) + body_for_anchor(anchor);
+            if cost > remaining {
+                continue;
+            }
+            let priority = anchor.score / (cost as f64).powf(gamma);
+            let replace = best.is_none_or(|(best_index, best_priority)| {
+                priority > best_priority
+                    || (priority == best_priority
+                        && unique[best_index].record_index > anchor.record_index)
+            });
+            if replace {
+                best = Some((index, priority));
+            }
+        }
+        let Some((index, _)) = best else { break };
+        used[index] = true;
+        let anchor = unique[index];
+        let fixed = overhead(engine, anchor.record_index);
+        if remaining <= fixed + 3 {
+            break;
+        }
+        let allocation = body_for_anchor(&anchor).min(remaining - fixed);
+        if allocation < 4 {
+            break;
+        }
+        let Some(span) = extract_one(engine, anchor, allocation) else {
+            continue;
+        };
+        let cost = estimate_tokens(&span.text) + fixed;
+        if cost <= remaining {
+            remaining -= cost;
+            chosen.push((anchor, span, allocation));
+        }
+        if remaining <= fixed + 5 {
+            break;
         }
     }
 
-    spans.sort_by(|a, b| {
-        a.record_id
-            .cmp(&b.record_id)
-            .then(a.byte_start.cmp(&b.byte_start))
-            .then(b.score.total_cmp(&a.score))
-    });
-    let mut merged: Vec<ExtractedSpan> = Vec::new();
-    for span in spans {
-        if let Some(last) = merged.last_mut() {
-            if last.record_index == span.record_index && span.byte_start <= last.byte_end {
-                if span.byte_end > last.byte_end {
-                    last.byte_end = span.byte_end;
-                    let record = &engine.records[last.record_index];
-                    last.text = record.text[last.byte_start..last.byte_end]
-                        .trim()
-                        .to_owned();
-                    last.line_end = record.line_number_at(last.byte_end.saturating_sub(1));
-                    last.score += span.score;
-                    last.bridge |= span.bridge;
-                }
+    // Spend leftover budget where the greedy compression order says it is most
+    // valuable: widen already-selected contiguous line/sentence windows. This
+    // uses the residual budget instead of imposing an artificial span-count cap.
+    for pass in 0..2 {
+        let mut grew = false;
+        let order: Vec<usize> = {
+            let mut order: Vec<_> = (0..chosen.len()).collect();
+            order.sort_by(|&a, &b| {
+                chosen[b]
+                    .1
+                    .score
+                    .total_cmp(&chosen[a].1.score)
+                    .then(chosen[a].1.record_index.cmp(&chosen[b].1.record_index))
+            });
+            order
+        };
+        for position in order {
+            if remaining < 8 {
+                break;
+            }
+            let (anchor, old_span, allocation) = chosen[position].clone();
+            if allocation >= expanded_body {
                 continue;
             }
+            let fixed = overhead(engine, anchor.record_index);
+            let target = expanded_body.min(allocation + remaining / (2 - pass));
+            if target <= allocation {
+                continue;
+            }
+            if let Some(new_span) = extract_one(engine, anchor, target) {
+                let old_cost = estimate_tokens(&old_span.text) + fixed;
+                let new_cost = estimate_tokens(&new_span.text) + fixed;
+                if new_cost > old_cost && new_cost - old_cost <= remaining {
+                    remaining -= new_cost - old_cost;
+                    chosen[position] = (anchor, new_span, target);
+                    grew = true;
+                }
+            }
         }
-        merged.push(span);
+        if !grew {
+            break;
+        }
     }
-    merged.sort_by(|a, b| {
+
+    let mut spans: Vec<_> = chosen.into_iter().map(|(_, span, _)| span).collect();
+    spans.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then(a.record_id.cmp(&b.record_id))
             .then(a.byte_start.cmp(&b.byte_start))
     });
-    merged.truncate(10);
-    merged
+    spans
 }
 
 #[cfg(test)]

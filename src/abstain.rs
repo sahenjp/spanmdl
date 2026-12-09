@@ -16,6 +16,8 @@ pub struct AbstentionReport {
     pub coverage_ratio: f64,
     pub rare_coverage: f64,
     pub missing_spans: Vec<String>,
+    pub contiguous_coverage: f64,
+    pub coverage_islands: usize,
 }
 
 fn is_boundary(c: char) -> bool {
@@ -32,6 +34,8 @@ pub fn evaluate_abstention(
     byte_bits: &[f32],
     covered: &[bool],
     explained_bits: f64,
+    forced_missing: &[String],
+    strong_nonascii_copy: bool,
 ) -> AbstentionReport {
     let char_ranges: Vec<(usize, usize, char)> = normalized_query
         .char_indices()
@@ -190,16 +194,114 @@ pub fn evaluate_abstention(
         }
     }
 
+    let mut best_run_bits = 0.0f64;
+    let mut current_run_bits = 0.0f64;
+    let mut best_run_chars = 0usize;
+    let mut current_run_chars = 0usize;
+    let mut coverage_islands = 0usize;
+    let mut was_covered = false;
+    for (index, &bit) in char_bits.iter().enumerate() {
+        if char_covered[index] {
+            if !was_covered {
+                coverage_islands += 1;
+            }
+            current_run_bits += bit;
+            current_run_chars += 1;
+            best_run_bits = best_run_bits.max(current_run_bits);
+            best_run_chars = best_run_chars.max(current_run_chars);
+            was_covered = true;
+        } else {
+            current_run_bits = 0.0;
+            current_run_chars = 0;
+            was_covered = false;
+        }
+    }
+    let contiguous_coverage = if total_bits > 0.0 {
+        (best_run_bits / total_bits).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let _max_contiguous_chars = best_run_chars;
+
     let missing_rare_ratio = if rare_total > 0.0 {
         (missing_rare_bits / rare_total).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let verdict = if central_missing_span || missing_rare_ratio >= 0.25 {
+
+    // Identifier-like ASCII runs are indivisible evidence atoms. A copy of a
+    // short substring inside a long invented identifier is not evidence for
+    // the identifier itself; require a contiguous majority of the atom.
+    let mut fragmented_rare_token = false;
+    let mut run_start: Option<usize> = None;
+    for index in 0..=char_ranges.len() {
+        let token_char = index < char_ranges.len() && {
+            let c = char_ranges[index].2;
+            c.is_ascii_alphanumeric() || c == '_' || c == '-'
+        };
+        if token_char && run_start.is_none() {
+            run_start = Some(index);
+        }
+        let close = run_start.is_some() && (!token_char || index == char_ranges.len());
+        if close {
+            let start = run_start.take().unwrap();
+            let end = index;
+            let length = end - start;
+            if length >= 6 {
+                let bit_sum: f64 = char_bits[start..end].iter().sum();
+                let rare_enough = bit_sum / length as f64 >= threshold * 0.72;
+                let mut best_contiguous = 0usize;
+                let mut current = 0usize;
+                let mut covered_total = 0usize;
+                for covered in &char_covered[start..end] {
+                    if *covered {
+                        current += 1;
+                        covered_total += 1;
+                        best_contiguous = best_contiguous.max(current);
+                    } else {
+                        current = 0;
+                    }
+                }
+                if rare_enough && best_contiguous * 2 < length && covered_total * 4 < length * 3 {
+                    fragmented_rare_token = true;
+                    let byte_start = char_ranges[start].0;
+                    let byte_end = char_ranges[end - 1].1;
+                    let piece = if original_query.len() == normalized_query.len() {
+                        original_query
+                            .get(byte_start..byte_end)
+                            .unwrap_or(&normalized_query[byte_start..byte_end])
+                            .to_owned()
+                    } else {
+                        normalized_query[byte_start..byte_end].to_owned()
+                    };
+                    if !missing.contains(&piece) {
+                        missing.push(piece);
+                    }
+                }
+            }
+        }
+    }
+
+    for piece in forced_missing {
+        if !piece.is_empty() && !missing.contains(piece) {
+            missing.push(piece.clone());
+        }
+    }
+    let forced_fragmented = !forced_missing.is_empty();
+    let strong_local_explanation = (coverage_ratio >= 0.32
+        && rare_coverage >= 0.38
+        && contiguous_coverage >= 0.30
+        && coverage_islands <= 4)
+        || (strong_nonascii_copy && coverage_ratio >= 0.08 && coverage_islands <= 4);
+    let verdict = if fragmented_rare_token
+        || forced_fragmented
+        || ((central_missing_span || missing_rare_ratio >= 0.25) && !strong_local_explanation)
+    {
         Verdict::Abstain
-    } else if (coverage_ratio >= 0.28 && rare_coverage >= 0.55)
+    } else if (strong_nonascii_copy && coverage_ratio >= 0.08)
+        || (coverage_ratio >= 0.28 && rare_coverage >= 0.55)
         || (coverage_ratio >= 0.52 && rare_coverage >= 0.42)
-        || coverage_ratio >= 0.40
+        || coverage_ratio >= 0.38
     {
         Verdict::Grounded
     } else if coverage_ratio >= 0.08 || rare_coverage >= 0.12 {
@@ -217,6 +319,8 @@ pub fn evaluate_abstention(
         coverage_ratio,
         rare_coverage,
         missing_spans: missing,
+        contiguous_coverage,
+        coverage_islands,
     }
 }
 
@@ -234,6 +338,8 @@ mod tests {
             &bits,
             &covered,
             0.0,
+            &[],
+            false,
         );
         assert_eq!(report.verdict, Verdict::Abstain);
         assert!(!report.missing_spans.is_empty());

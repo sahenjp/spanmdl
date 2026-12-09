@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 const ALPHA: f64 = 0.18;
 const MAX_QUERY_SEEDS: usize = 24;
-const POSTING_LIMIT: usize = 2048;
+const POSTING_LIMIT: usize = 256;
+const LOCAL_WINDOW_BYTES: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub(crate) struct QueryAnalysis {
@@ -102,6 +103,24 @@ fn select_query_seeds(analysis: &QueryAnalysis) -> Vec<SeedWindow> {
     let windows = seed_windows(analysis);
     let mut covered = vec![false; analysis.normalized.len() + 1];
     let mut selected = Vec::new();
+    let chars: Vec<(usize, char)> = analysis.normalized.char_indices().collect();
+    for token in chars.split(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
+        if token.len() >= 5 {
+            for triple in [&token[..3], &token[token.len() - 3..]] {
+                let start = triple[0].0;
+                let end = triple[2].0 + triple[2].1.len_utf8();
+                for covered_byte in covered.iter_mut().take(end).skip(start) {
+                    *covered_byte = true;
+                }
+                selected.push(SeedWindow {
+                    start,
+                    end,
+                    key: seed_key(3, &[triple[0].1, triple[1].1, triple[2].1]),
+                    score: 99.0,
+                });
+            }
+        }
+    }
     for window in windows {
         if selected.len() >= MAX_QUERY_SEEDS {
             break;
@@ -221,6 +240,68 @@ fn static_gain(analysis: &QueryAnalysis, matches: &[MatchedRange]) -> f64 {
     bits - copy_total
 }
 
+fn merge_separator_bridged_matches(
+    query: &str,
+    record: &str,
+    matches: &mut Vec<MatchedRange>,
+    analysis: &QueryAnalysis,
+) {
+    if matches.len() < 2 {
+        return;
+    }
+    matches.sort_by(|a, b| {
+        a.query_start
+            .cmp(&b.query_start)
+            .then(a.record_start.cmp(&b.record_start))
+    });
+    let mut out: Vec<MatchedRange> = Vec::new();
+    for item in matches.drain(..) {
+        let mut merged = false;
+        if let Some(last) = out.last_mut() {
+            let query_gap = item.query_start.saturating_sub(last.query_end);
+            let record_gap = item.record_start.saturating_sub(last.record_end);
+            let ordered =
+                item.query_start >= last.query_end && item.record_start >= last.record_end;
+            let query_separator = query
+                .get(last.query_end..item.query_start)
+                .is_some_and(|gap| {
+                    gap.chars()
+                        .all(|c| c.is_whitespace() || matches!(c, '_' | '-' | '/' | ':'))
+                });
+            let record_separator =
+                record
+                    .get(last.record_end..item.record_start)
+                    .is_some_and(|gap| {
+                        !gap.is_empty() && gap.chars().all(|c| matches!(c, '_' | '-' | '/' | ':'))
+                    });
+            if ordered
+                && query_gap <= 2
+                && record_gap <= 3
+                && query_separator
+                && (record_gap == 0 || record_separator)
+            {
+                let query_start = last.query_start;
+                let query_end = item.query_end;
+                let byte_length = (query_end - query_start).max(1) as f64;
+                let left_cost =
+                    last.copy_cost_per_byte * (last.query_end - last.query_start) as f64;
+                let right_cost =
+                    item.copy_cost_per_byte * (item.query_end - item.query_start) as f64;
+                let copy_total = (left_cost + right_cost) * 0.62;
+                last.query_end = query_end;
+                last.record_end = item.record_end;
+                last.copy_cost_per_byte = copy_total / byte_length;
+                last.weight = analysis.bits(query_start, query_end) - copy_total;
+                merged = true;
+            }
+        }
+        if !merged {
+            out.push(item);
+        }
+    }
+    *matches = out;
+}
+
 pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
     type SeedHit = (usize, usize, usize, usize, usize);
     let mut hits_by_record: FastMap<usize, Vec<SeedHit>> = FastMap::default();
@@ -243,8 +324,15 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
         let Some(record) = engine.record(record_index) else {
             continue;
         };
+        let window_len = record.normalized.len().clamp(2, LOCAL_WINDOW_BYTES);
         let mut matches = Vec::new();
+        let mut seen_diagonals = HashSet::new();
         for (query_start, query_end, record_position, df, seed_length) in hits {
+            // All seed hits on one query/record diagonal extend to the same
+            // maximal copy. Extend that copy once rather than once per seed.
+            if !seen_diagonals.insert(record_position as isize - query_start as isize) {
+                continue;
+            }
             if let Some((qs, qe, rs, re)) = extend_match(
                 &analysis.normalized,
                 &record.normalized,
@@ -254,9 +342,18 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
                 seed_length,
             ) {
                 let byte_length = (qe - qs).max(1) as f64;
-                let copy_total = (1.0 + df as f64).log2();
+                // A compressed copy must pay for both its displacement in the
+                // local window and the popularity of the seed that found it.
+                // The window term is scaled because a copy token also carries
+                // length/flag bits; this makes an isolated three-byte ASCII
+                // coincidence approximately bit-neutral while preserving the
+                // large positive gain of contiguous symbols and CJK phrases.
+                let copy_total = 1.35 * (window_len as f64).log2() + (1.0 + df as f64).log2();
                 let copy_cost_per_byte = copy_total / byte_length;
                 let weight = analysis.bits(qs, qe) - copy_total;
+                if weight <= 0.0 {
+                    continue;
+                }
                 matches.push(MatchedRange {
                     query_start: qs,
                     query_end: qe,
@@ -303,7 +400,53 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
                 matches.push(item);
             }
         }
-        matches.truncate(10);
+
+        merge_separator_bridged_matches(
+            &analysis.normalized,
+            &record.normalized,
+            &mut matches,
+            analysis,
+        );
+
+        // Long records are not allowed to aggregate independent coincidences
+        // from opposite ends of the file. Evaluate every localized compression
+        // window and keep only the strongest contiguous explanation.
+        if record.normalized.len() > LOCAL_WINDOW_BYTES && matches.len() > 1 {
+            matches.sort_by(|a, b| {
+                a.record_start
+                    .cmp(&b.record_start)
+                    .then(a.record_end.cmp(&b.record_end))
+            });
+            let mut best_group: Vec<MatchedRange> = Vec::new();
+            let mut best_gain = 0.0;
+            for start in 0..matches.len() {
+                let window_start = matches[start].record_start;
+                let mut end = start;
+                while end < matches.len()
+                    && matches[end].record_start < window_start + LOCAL_WINDOW_BYTES
+                {
+                    end += 1;
+                }
+                let group: Vec<_> = matches[start..end].to_vec();
+                let gain = static_gain(analysis, &group);
+                let contiguous: usize = group
+                    .iter()
+                    .map(|item| item.query_end - item.query_start)
+                    .sum();
+                let best_contiguous: usize = best_group
+                    .iter()
+                    .map(|item| item.query_end - item.query_start)
+                    .sum();
+                if gain > best_gain
+                    || ((gain - best_gain).abs() < 1e-9 && contiguous > best_contiguous)
+                {
+                    best_gain = gain;
+                    best_group = group;
+                }
+            }
+            matches = best_group;
+        }
+        matches.truncate(12);
         let gain = static_gain(analysis, &matches);
         if gain > 0.0 {
             candidates.push(Candidate {
@@ -333,6 +476,28 @@ fn marginal_gain(analysis: &QueryAnalysis, candidate: &Candidate, residual: &[f6
     total
 }
 
+fn covers_complete_token(normalized: &str, start: usize, end: usize) -> bool {
+    let mut token_start: Option<usize> = None;
+    for (index, c) in normalized
+        .char_indices()
+        .chain(std::iter::once((normalized.len(), ' ')))
+    {
+        let token_char = c.is_alphanumeric() || matches!(c, '_' | '-');
+        if token_char && token_start.is_none() {
+            token_start = Some(index);
+        }
+        if let Some(first) = token_start {
+            if !token_char {
+                if first >= start && index <= end && index - first >= 4 {
+                    return true;
+                }
+                token_start = None;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn select_anchors(
     engine: &SpanEngine,
     analysis: &QueryAnalysis,
@@ -348,13 +513,35 @@ pub(crate) fn select_anchors(
     let mut covered = vec![false; analysis.normalized.len() + 1];
     let mut chosen = vec![false; candidates.len()];
     let mut anchors = Vec::new();
+    let candidate_pos: FastMap<usize, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| (candidate.record_index, index))
+        .collect();
+    let mut neighborhood_gain = vec![0.0; candidates.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        for distance in [1isize, 2] {
+            let decay = if distance == 1 { 0.30 } else { 0.16 };
+            for direction in [-1isize, 1] {
+                if let Some(neighbor_record) =
+                    structural_neighbor(engine, candidate.record_index, direction * distance)
+                {
+                    if let Some(&neighbor) = candidate_pos.get(&neighbor_record) {
+                        neighborhood_gain[index] += decay * candidates[neighbor].static_gain;
+                    }
+                }
+            }
+        }
+    }
     while anchors.len() < max_anchors {
         let mut best: Option<(usize, f64)> = None;
         for (index, candidate) in candidates.iter().enumerate() {
             if chosen[index] {
                 continue;
             }
-            let mut gain = marginal_gain(analysis, candidate, &residual);
+            let mut gain = marginal_gain(analysis, candidate, &residual)
+                + 0.60 * candidate.static_gain
+                + neighborhood_gain[index];
             if anchors.iter().any(|anchor: &SelectedAnchor| {
                 engine
                     .record(anchor.record_index)
@@ -379,9 +566,16 @@ pub(crate) fn select_anchors(
         chosen[index] = true;
         let candidate = &candidates[index];
         for item in &candidate.matches {
+            // A fragment inside a longer identifier does not counterfactually
+            // explain that identifier. It still contributes coverage, but it
+            // suppresses far less residual uncertainty than a complete token
+            // or phrase copy.
+            let complete =
+                covers_complete_token(&analysis.normalized, item.query_start, item.query_end);
+            let retention = if complete { ALPHA } else { 0.68 };
             for byte in item.query_start..item.query_end {
                 let initial = residual[byte];
-                let reduced = ALPHA * initial + (1.0 - ALPHA) * item.copy_cost_per_byte;
+                let reduced = retention * initial + (1.0 - retention) * item.copy_cost_per_byte;
                 residual[byte] = initial.min(reduced);
                 covered[byte] = true;
             }
@@ -403,22 +597,73 @@ fn char_boundaries(text: &str) -> Vec<usize> {
         .collect()
 }
 
+fn same_structural_line(a: &crate::model::Record, b: &crate::model::Record) -> bool {
+    match (&a.session_id, &b.session_id) {
+        (Some(left), Some(right)) => left == right,
+        _ => a.source == b.source,
+    }
+}
+
+fn structural_neighbor(engine: &SpanEngine, record_index: usize, step: isize) -> Option<usize> {
+    let neighbor = record_index.checked_add_signed(step)?;
+    let current = engine.record(record_index)?;
+    let record = engine.record(neighbor)?;
+    same_structural_line(current, record).then_some(neighbor)
+}
+
+fn push_bridge_string(
+    found: &mut Vec<(f64, String)>,
+    seen: &mut HashSet<String>,
+    query: &str,
+    text: &str,
+    score: f64,
+) {
+    if score < 2.35 || query.contains(text) || !seen.insert(text.to_owned()) {
+        return;
+    }
+    found.push((score, text.to_owned()));
+}
+
 fn bridge_strings(
     engine: &SpanEngine,
     analysis: &QueryAnalysis,
     anchors: &[SelectedAnchor],
 ) -> Vec<String> {
     let mut found = Vec::<(f64, String)>::new();
-    for anchor in anchors.iter().filter(|anchor| !anchor.bridge).take(4) {
-        let Some(best) = anchor.matches.first() else {
+    let mut seen_bridge_strings = HashSet::new();
+    let mut scan_positions = Vec::<(usize, usize)>::new();
+    for anchor in anchors.iter().filter(|anchor| !anchor.bridge).take(6) {
+        let Some(best) = anchor.matches.iter().max_by(|a, b| {
+            a.weight
+                .total_cmp(&b.weight)
+                .then((a.query_end - a.query_start).cmp(&(b.query_end - b.query_start)))
+        }) else {
             continue;
         };
-        let Some(record) = engine.record(anchor.record_index) else {
+        scan_positions.push((
+            anchor.record_index,
+            (best.record_start + best.record_end) / 2,
+        ));
+        // A high-gain record diffuses evidence affinity to the adjacent turns
+        // in the same one-dimensional session/file ordering. Scanning those
+        // neighborhoods finds bridge symbols without dialogue-specific rules.
+        for step in [-2isize, -1, 1, 2] {
+            if let Some(neighbor) = structural_neighbor(engine, anchor.record_index, step) {
+                if let Some(record) = engine.record(neighbor) {
+                    scan_positions.push((neighbor, record.normalized.len() / 2));
+                }
+            }
+        }
+    }
+    scan_positions.sort_unstable();
+    scan_positions.dedup();
+
+    for (record_index, center) in scan_positions {
+        let Some(record) = engine.record(record_index) else {
             continue;
         };
-        let center = (best.record_start + best.record_end) / 2;
-        let mut start = center.saturating_sub(180);
-        let mut end = (center + 180).min(record.normalized.len());
+        let mut start = center.saturating_sub(220);
+        let mut end = (center + 220).min(record.normalized.len());
         while start > 0 && !record.normalized.is_char_boundary(start) {
             start -= 1;
         }
@@ -432,46 +677,105 @@ fn bridge_strings(
         let bits = engine.model.bits_for_normalized(neighborhood);
         let positions = char_boundaries(neighborhood);
         let chars: Vec<char> = neighborhood.chars().collect();
-        for width in [5usize, 9, 14, 20] {
-            if chars.len() < width {
+
+        // Maximal alphanumeric connector runs are structural compression
+        // atoms. ASCII hops use whole atoms (and adjacent atom pairs) instead
+        // of arbitrary character windows, avoiding partial fragments such as
+        // "leac" that copy only by coincidence. Long non-ASCII runs still use
+        // bounded UTF-8 windows because they have no whitespace token edges.
+        let mut tokens: Vec<(usize, usize, f64)> = Vec::new();
+        let mut token_start: Option<usize> = None;
+        for index in 0..=chars.len() {
+            let token_char = index < chars.len() && {
+                let c = chars[index];
+                c.is_alphanumeric() || matches!(c, '_' | '-' | '\'')
+            };
+            if token_char && token_start.is_none() {
+                token_start = Some(index);
+            }
+            if token_start.is_some() && (!token_char || index == chars.len()) {
+                let first = token_start.take().unwrap();
+                let length = index - first;
+                let nonascii = chars[first..index].iter().any(|c| !c.is_ascii());
+                if length >= if nonascii { 2 } else { 4 } {
+                    let total: f64 = bits[first..index].iter().map(|bit| f64::from(*bit)).sum();
+                    let mean = total / length as f64;
+                    if nonascii && length > 12 {
+                        for width in [4usize, 6, 8, 12] {
+                            if length < width {
+                                continue;
+                            }
+                            for part in 0..=length - width {
+                                let a = first + part;
+                                let b = a + width;
+                                let byte_start = positions[a];
+                                let byte_end = positions[b];
+                                let text = &neighborhood[byte_start..byte_end];
+                                let part_mean =
+                                    bits[a..b].iter().map(|bit| f64::from(*bit)).sum::<f64>()
+                                        / width as f64;
+                                push_bridge_string(
+                                    &mut found,
+                                    &mut seen_bridge_strings,
+                                    &analysis.normalized,
+                                    text,
+                                    part_mean,
+                                );
+                            }
+                        }
+                    } else {
+                        let score = mean + 0.10 * length.min(18) as f64;
+                        tokens.push((first, index, score));
+                        let byte_start = positions[first];
+                        let byte_end = positions[index];
+                        push_bridge_string(
+                            &mut found,
+                            &mut seen_bridge_strings,
+                            &analysis.normalized,
+                            &neighborhood[byte_start..byte_end],
+                            score,
+                        );
+                    }
+                }
+            }
+        }
+        for pair in tokens.windows(2) {
+            let (left_start, left_end, left_score) = pair[0];
+            let (right_start, right_end, right_score) = pair[1];
+            let separator = right_start.saturating_sub(left_end);
+            if separator > 4 || right_end - left_start > 30 {
                 continue;
             }
-            for first in 0..=chars.len() - width {
-                let byte_start = positions[first];
-                let byte_end = positions[first + width];
-                let text = &neighborhood[byte_start..byte_end];
-                let significant = text
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || (*c as u32) > 0x7f)
-                    .count();
-                if significant < width.min(4) || analysis.normalized.contains(text) {
-                    continue;
-                }
-                let whitespace = text.chars().filter(|c| c.is_whitespace()).count();
-                if whitespace > 2 {
-                    continue;
-                }
-                let score: f64 = bits[first..first + width]
-                    .iter()
-                    .map(|bit| f64::from(*bit))
-                    .sum::<f64>()
-                    / width as f64;
-                if score < 2.55 {
-                    continue;
-                }
-                if found
-                    .iter()
-                    .any(|(_, old)| old.contains(text) || text.contains(old))
-                {
-                    continue;
-                }
-                found.push((score, text.to_owned()));
+            let byte_start = positions[left_start];
+            let byte_end = positions[right_end];
+            let text = &neighborhood[byte_start..byte_end];
+            if text.chars().any(|c| c == '\n') {
+                continue;
             }
+            push_bridge_string(
+                &mut found,
+                &mut seen_bridge_strings,
+                &analysis.normalized,
+                text,
+                (left_score + right_score) * 0.5 + 0.25,
+            );
         }
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    found.truncate(4);
-    found.into_iter().map(|(_, text)| text).collect()
+    let mut filtered: Vec<(f64, String)> = Vec::new();
+    for item in found {
+        if filtered
+            .iter()
+            .any(|(_, old)| old.contains(&item.1) || item.1.contains(old))
+        {
+            continue;
+        }
+        filtered.push(item);
+        if filtered.len() >= 8 {
+            break;
+        }
+    }
+    filtered.into_iter().map(|(_, text)| text).collect()
 }
 
 fn best_span_anchors(anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
@@ -492,6 +796,62 @@ fn best_span_anchors(anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
             })
         })
         .collect()
+}
+
+fn diffused_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
+    fn add(out: &mut Vec<SpanAnchor>, item: SpanAnchor) {
+        if let Some(old) = out
+            .iter_mut()
+            .find(|old| old.record_index == item.record_index)
+        {
+            // Local evidence pulses superpose. Keeping the nonempty direct
+            // focus preserves exact extraction while the summed affinity lets
+            // converging neighbors outrank isolated coincidences.
+            old.score += item.score;
+            let empty_old = old.normalized_end <= old.normalized_start;
+            let direct_replaces_bridge = !item.bridge && old.bridge;
+            if item.normalized_end > item.normalized_start && (empty_old || direct_replaces_bridge)
+            {
+                old.normalized_start = item.normalized_start;
+                old.normalized_end = item.normalized_end;
+                old.bridge = item.bridge;
+            }
+            old.bridge |= item.bridge;
+        } else {
+            out.push(item);
+        }
+    }
+
+    let mut out = Vec::new();
+    for item in best_span_anchors(anchors) {
+        add(&mut out, item);
+    }
+    for anchor in anchors {
+        for distance in [1isize, 2] {
+            let decay = if distance == 1 { 0.56 } else { 0.32 };
+            for direction in [-1isize, 1] {
+                let step = direction * distance;
+                let Some(neighbor) = structural_neighbor(engine, anchor.record_index, step) else {
+                    continue;
+                };
+                let normalized_end = engine
+                    .record(neighbor)
+                    .map(|record| record.normalized.len().min(1))
+                    .unwrap_or(0);
+                add(
+                    &mut out,
+                    SpanAnchor {
+                        record_index: neighbor,
+                        normalized_start: 0,
+                        normalized_end,
+                        score: anchor.gain * decay,
+                        bridge: anchor.bridge,
+                    },
+                );
+            }
+        }
+    }
+    out
 }
 
 fn truncate_to_budget(rendered: &mut String, budget: usize) {
@@ -561,6 +921,105 @@ fn compose_rendered(
     out
 }
 
+fn fragmented_ascii_tokens(
+    engine: &SpanEngine,
+    query: &str,
+    analysis: &QueryAnalysis,
+    candidates: &[Candidate],
+) -> Vec<String> {
+    let chars: Vec<(usize, usize, char)> = analysis
+        .normalized
+        .char_indices()
+        .map(|(start, c)| (start, start + c.len_utf8(), c))
+        .collect();
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for index in 0..=chars.len() {
+        let token_char = index < chars.len() && {
+            let c = chars[index].2;
+            c.is_ascii_alphanumeric() || c == '_' || c == '-'
+        };
+        if token_char && start.is_none() {
+            start = Some(index);
+        }
+        if start.is_some() && (!token_char || index == chars.len()) {
+            let first = start.take().unwrap();
+            let length = index - first;
+            if length >= 6 {
+                let byte_start = chars[first].0;
+                let byte_end = chars[index - 1].1;
+                let bits_per_byte =
+                    analysis.bits(byte_start, byte_end) / (byte_end - byte_start) as f64;
+                if bits_per_byte >= 2.65 {
+                    let required = (length * 3).div_ceil(5);
+                    let mut best = 0usize;
+                    for candidate in candidates {
+                        let mut intervals: Vec<_> = candidate
+                            .matches
+                            .iter()
+                            .filter_map(|item| {
+                                let overlap_start = item.query_start.max(byte_start);
+                                let overlap_end = item.query_end.min(byte_end);
+                                (overlap_end > overlap_start).then_some((
+                                    overlap_start,
+                                    overlap_end,
+                                    item.record_start,
+                                    item.record_end,
+                                ))
+                            })
+                            .collect();
+                        intervals.sort_unstable();
+                        let mut merged: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        for item in intervals {
+                            if let Some(last) = merged.last_mut() {
+                                let query_connected = item.0 <= last.1;
+                                let record_connected = if item.1 <= last.1 {
+                                    true
+                                } else if item.2 >= last.3 {
+                                    engine
+                                        .record(candidate.record_index)
+                                        .and_then(|record| record.normalized.get(last.3..item.2))
+                                        .is_some_and(|gap| {
+                                            !gap.is_empty()
+                                                && gap.len() <= 3
+                                                && gap
+                                                    .chars()
+                                                    .all(|c| matches!(c, '_' | '-' | '/' | ':'))
+                                        })
+                                } else {
+                                    false
+                                };
+                                if query_connected && record_connected {
+                                    last.1 = last.1.max(item.1);
+                                    last.3 = last.3.max(item.3);
+                                    continue;
+                                }
+                            }
+                            merged.push(item);
+                        }
+                        for item in merged {
+                            best = best.max(item.1 - item.0);
+                        }
+                    }
+                    if best < required {
+                        let piece = if query.len() == analysis.normalized.len() {
+                            query
+                                .get(byte_start..byte_end)
+                                .unwrap_or(&analysis.normalized[byte_start..byte_end])
+                        } else {
+                            &analysis.normalized[byte_start..byte_end]
+                        };
+                        if !out.iter().any(|old| old == piece) {
+                            out.push(piece.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchOutput {
     pub query: String,
@@ -575,39 +1034,56 @@ pub struct SearchOutput {
     pub coverage_ratio: f64,
     pub rare_coverage: f64,
     pub missing_spans: Vec<String>,
+    pub contiguous_coverage: f64,
+    pub coverage_islands: usize,
     pub rendered: String,
 }
 
 pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchOutput {
     let analysis = QueryAnalysis::new(engine, query);
     let candidates = retrieve_candidates(engine, &analysis);
-    let direct_limit = if budget_tokens <= 800 { 7 } else { 12 };
+    let direct_limit = if budget_tokens <= 800 { 24 } else { 96 };
     let (mut anchors, residual, covered) =
         select_anchors(engine, &analysis, &candidates, direct_limit, false);
 
     let bridges = bridge_strings(engine, &analysis, &anchors);
+    let bridge_analyses: Vec<_> = bridges
+        .into_iter()
+        .take(3)
+        .map(|bridge| QueryAnalysis::new(engine, &bridge))
+        .collect();
+    // Independent bridge probes are evaluated concurrently but joined in
+    // their original order, keeping the resulting ranking deterministic.
+    let bridge_results: Vec<_> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = bridge_analyses
+            .iter()
+            .map(|bridge_analysis| {
+                scope.spawn(|| {
+                    let bridge_candidates = retrieve_candidates(engine, bridge_analysis);
+                    select_anchors(engine, bridge_analysis, &bridge_candidates, 6, true).0
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap_or_default())
+            .collect()
+    });
     let mut existing: HashSet<usize> = anchors.iter().map(|anchor| anchor.record_index).collect();
-    for bridge in bridges.into_iter().take(3) {
-        let bridge_analysis = QueryAnalysis::new(engine, &bridge);
-        let bridge_candidates = retrieve_candidates(engine, &bridge_analysis);
-        let (bridge_anchors, _, _) =
-            select_anchors(engine, &bridge_analysis, &bridge_candidates, 4, true);
+    for bridge_anchors in bridge_results {
         for mut anchor in bridge_anchors {
             if existing.insert(anchor.record_index) {
                 anchor.gain *= 0.72;
                 anchors.push(anchor);
             }
-            if anchors.len() >= direct_limit + 4 {
+            if anchors.len() >= direct_limit + 24 {
                 break;
             }
         }
-        if anchors.len() >= direct_limit + 4 {
+        if anchors.len() >= direct_limit + 24 {
             break;
         }
     }
 
-    let activated: HashSet<usize> = anchors.iter().map(|anchor| anchor.record_index).collect();
-    let state_diffs = detect_state_diffs(engine, query, &activated);
     let initial_total: f64 = analysis
         .byte_bits
         .iter()
@@ -620,16 +1096,37 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
         .copied()
         .sum();
     let explained_bits = (initial_total - residual_total).max(0.0);
+    let forced_missing = fragmented_ascii_tokens(engine, query, &analysis, &candidates);
+    let strong_nonascii_copy = candidates.iter().any(|candidate| {
+        candidate.matches.iter().any(|item| {
+            analysis.normalized[item.query_start..item.query_end]
+                .chars()
+                .fold((0usize, 0usize), |(best, current), c| {
+                    let current = if c.is_alphanumeric() && !c.is_ascii() {
+                        current + 1
+                    } else {
+                        0
+                    };
+                    (best.max(current), current)
+                })
+                .0
+                >= 4
+        })
+    });
     let report = evaluate_abstention(
         query,
         &analysis.normalized,
         &analysis.byte_bits,
         &covered,
         explained_bits,
+        &forced_missing,
+        strong_nonascii_copy,
     );
 
-    let span_anchors = best_span_anchors(&anchors);
+    let span_anchors = diffused_span_anchors(engine, &anchors);
     let spans = extract_spans(engine, &span_anchors, budget_tokens);
+    let activated: HashSet<usize> = spans.iter().map(|span| span.record_index).collect();
+    let state_diffs = detect_state_diffs(engine, query, &activated);
 
     let mut render_spans = spans.clone();
     let mut render_diffs = state_diffs.clone();
@@ -665,6 +1162,8 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
         coverage_ratio: report.coverage_ratio,
         rare_coverage: report.rare_coverage,
         missing_spans: report.missing_spans,
+        contiguous_coverage: report.contiguous_coverage,
+        coverage_islands: report.coverage_islands,
         rendered,
     }
 }
