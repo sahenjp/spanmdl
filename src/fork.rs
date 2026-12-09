@@ -109,9 +109,8 @@ fn query_activated(line: &str, normalized_query: &str) -> bool {
 fn distinct_state(row_a: &LineRow, row_b: &LineRow, engine: &SpanEngine) -> bool {
     let a = &engine.records[row_a.record_index];
     let b = &engine.records[row_b.record_index];
-    match (a.timestamp_epoch, b.timestamp_epoch) {
-        (Some(x), Some(y)) if x != y => return true,
-        _ => {}
+    if let (Some(x), Some(y)) = (a.timestamp_epoch, b.timestamp_epoch) {
+        return x != y;
     }
     match (&a.timestamp_label, &b.timestamp_label) {
         (Some(x), Some(y)) if x != y => return true,
@@ -131,7 +130,10 @@ pub fn detect_state_diffs(
 ) -> Vec<StateDiff> {
     let normalized_query = normalize_text(query).text;
     let mut rows = Vec::new();
-    for &record_index in activated_records.iter().take(48) {
+    let mut active_records: Vec<usize> = activated_records.iter().copied().collect();
+    active_records.sort_unstable();
+    active_records.truncate(48);
+    for &record_index in &active_records {
         let Some(record) = engine.record(record_index) else {
             continue;
         };
@@ -184,9 +186,14 @@ pub fn detect_state_diffs(
             }
             let raw_suffix_a = a.line[prefix_bytes_a..].trim();
             let raw_suffix_b = b.line[prefix_bytes_b..].trim();
+            let single_character_value_fork = raw_suffix_a.chars().count() == 1
+                && raw_suffix_b.chars().count() == 1
+                && raw_suffix_a.chars().all(|c| c.is_alphanumeric())
+                && raw_suffix_b.chars().all(|c| c.is_alphanumeric())
+                && prefix_chars >= 8;
             if raw_suffix_a == raw_suffix_b
-                || raw_suffix_a.chars().count() < 2
-                || raw_suffix_b.chars().count() < 2
+                || (!single_character_value_fork
+                    && (raw_suffix_a.chars().count() < 2 || raw_suffix_b.chars().count() < 2))
             {
                 continue;
             }
@@ -216,7 +223,9 @@ pub fn detect_state_diffs(
             };
             let suffix_a = effective_a.as_str();
             let suffix_b = effective_b.as_str();
-            if suffix_a == suffix_b || suffix_a.chars().count() < 2 || suffix_b.chars().count() < 2
+            if suffix_a == suffix_b
+                || (!single_character_value_fork
+                    && (suffix_a.chars().count() < 2 || suffix_b.chars().count() < 2))
             {
                 continue;
             }
@@ -226,7 +235,12 @@ pub fn detect_state_diffs(
             }
             let anchor_bits = mean_bits(engine, prefix);
             let continuation_bits = mean_bits(engine, suffix_a).max(mean_bits(engine, suffix_b));
-            if anchor_bits < 1.65 || continuation_bits < 2.2 {
+            let continuation_floor = if single_character_value_fork {
+                1.2
+            } else {
+                2.2
+            };
+            if anchor_bits < 1.65 || continuation_bits < continuation_floor {
                 continue;
             }
             let score = anchor_bits * prefix_chars as f64
@@ -264,26 +278,120 @@ mod tests {
     use super::*;
     use crate::model::RecordInput;
 
-    #[test]
-    fn detects_prefix_fork_without_rules() {
-        let mut engine = SpanEngine::new();
-        for (id, session, text) in [
-            ("a", "s1", "Alice lives in Austin."),
-            ("b", "s2", "Alice lives in Seattle."),
-        ] {
+    fn append_pair(
+        engine: &mut SpanEngine,
+        ts_a: Option<i64>,
+        ts_b: Option<i64>,
+        a: &str,
+        b: &str,
+    ) {
+        for (id, timestamp, text) in [("a", ts_a, a), ("b", ts_b, b)] {
             engine.append_record(RecordInput {
                 id: id.into(),
                 source: id.into(),
-                timestamp_epoch: Some(if id == "a" { 1 } else { 2 }),
+                timestamp_epoch: timestamp,
                 timestamp_label: None,
-                session_id: Some(session.into()),
+                session_id: Some(id.into()),
                 text: text.into(),
             });
         }
+    }
+
+    #[test]
+    fn detects_prefix_fork_without_rules() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(1),
+            Some(2),
+            "Alice lives in Austin.",
+            "Alice lives in Seattle.",
+        );
         let active = HashSet::from([0, 1]);
         let diffs = detect_state_diffs(&engine, "Where does Alice live?", &active);
         assert!(!diffs.is_empty());
         assert!(diffs[0].earlier_text.contains("Austin"));
         assert!(diffs[0].later_text.contains("Seattle"));
+    }
+
+    #[test]
+    fn simultaneous_timestamps_emit_no_temporal_diff() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(7),
+            Some(7),
+            "Alice lives in Austin.",
+            "Alice lives in Seattle.",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "Where does Alice live?", &active);
+        assert!(diffs.is_empty());
+    }
+
+    #[test]
+    fn one_character_config_value_fork_is_detected() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(1),
+            Some(2),
+            "replicas = 1",
+            "replicas = 2",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "What is replicas now?", &active);
+        assert!(!diffs.is_empty());
+        assert!(diffs[0].earlier_text.contains("replicas = 1"));
+        assert!(diffs[0].later_text.contains("replicas = 2"));
+    }
+
+    #[test]
+    fn active_record_cap_is_deterministic_across_hashset_iteration() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(1),
+            Some(2),
+            "parameter alpha value = 111",
+            "parameter alpha value = 222",
+        );
+        for index in 2..70 {
+            engine.append_record(RecordInput {
+                id: format!("filler-{index}"),
+                source: "filler".into(),
+                timestamp_epoch: Some(index as i64 + 10),
+                timestamp_label: None,
+                session_id: Some(format!("filler-{index}")),
+                text: format!("parameter alpha filler row xq{index:02} zzz"),
+            });
+        }
+
+        let mut expected = None;
+        for iteration in 0..100 {
+            let mut active = HashSet::new();
+            for step in 0..70 {
+                active.insert((step * 37 + iteration * 11) % 70);
+            }
+            let diffs = detect_state_diffs(&engine, "parameter alpha value", &active);
+            let fingerprint: Vec<_> = diffs
+                .iter()
+                .map(|diff| {
+                    (
+                        diff.anchor.clone(),
+                        diff.earlier_record_id.clone(),
+                        diff.later_record_id.clone(),
+                        diff.earlier_text.clone(),
+                        diff.later_text.clone(),
+                        diff.score.to_bits(),
+                    )
+                })
+                .collect();
+            if let Some(expected) = &expected {
+                assert_eq!(*expected, fingerprint, "iteration {iteration} differed");
+            } else {
+                expected = Some(fingerprint);
+            }
+        }
     }
 }

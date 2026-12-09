@@ -46,9 +46,17 @@ fn line_bounds(record: &Record, line: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn line_densities<'a>(engine: &'a SpanEngine, record: &'a Record) -> &'a Vec<f64> {
-    record.line_density_cache.get_or_init(|| {
-        (0..record.line_starts.len())
+fn line_densities(engine: &SpanEngine, record: &Record) -> std::sync::Arc<Vec<f64>> {
+    let version = engine.model_version();
+    let mut cache = record
+        .line_density_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stale = cache
+        .as_ref()
+        .is_none_or(|(cached_version, _)| *cached_version != version);
+    if stale {
+        let densities = (0..record.line_starts.len())
             .map(|line| {
                 let (start, end) = line_bounds(record, line);
                 let text = &record.text[start..end];
@@ -60,8 +68,10 @@ fn line_densities<'a>(engine: &'a SpanEngine, record: &'a Record) -> &'a Vec<f64
                 let sum: f32 = bits.iter().sum();
                 f64::from(sum) / text.len().max(1) as f64
             })
-            .collect()
-    })
+            .collect();
+        *cache = Some((version, std::sync::Arc::new(densities)));
+    }
+    std::sync::Arc::clone(&cache.as_ref().expect("line density cache initialized").1)
 }
 
 fn line_density(engine: &SpanEngine, record: &Record, line: usize) -> f64 {
@@ -85,6 +95,60 @@ fn char_ceil(text: &str, mut byte: usize) -> usize {
         byte += 1;
     }
     byte
+}
+
+fn atom_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '\'')
+}
+
+fn atom_range_containing_cut(text: &str, position: usize) -> Option<(usize, usize)> {
+    if position == 0 || position >= text.len() {
+        return None;
+    }
+    let mut run_start: Option<usize> = None;
+    for (index, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        let atom = index < text.len() && atom_char(c);
+        if atom && run_start.is_none() {
+            run_start = Some(index);
+        }
+        if let Some(start) = run_start {
+            if !atom {
+                if start < position && position < index {
+                    return Some((start, index));
+                }
+                run_start = None;
+            }
+        }
+    }
+    None
+}
+
+fn snap_window_boundaries(
+    text: &str,
+    mut start: usize,
+    mut end: usize,
+    focus_start: usize,
+    focus_end: usize,
+    token_budget: usize,
+) -> (usize, usize) {
+    if let Some((run_start, run_end)) = atom_range_containing_cut(text, start) {
+        if run_end <= focus_start && run_end < end {
+            start = run_end;
+        } else if estimate_tokens(&text[run_start..end]) <= token_budget {
+            start = run_start;
+        }
+    }
+    if let Some((run_start, run_end)) = atom_range_containing_cut(text, end) {
+        if estimate_tokens(&text[start..run_end]) <= token_budget {
+            end = run_end;
+        } else if run_start >= focus_end && run_start > start {
+            end = run_start;
+        }
+    }
+    (start, end)
 }
 
 fn bounded_sentence_window(
@@ -183,6 +247,16 @@ fn bounded_sentence_window(
                 best_end = char_floor(text, best_end.saturating_sub(amount).max(focus_end));
             }
         }
+        let snapped = snap_window_boundaries(
+            text,
+            best_start,
+            best_end,
+            focus_start,
+            focus_end,
+            token_budget,
+        );
+        best_start = snapped.0;
+        best_end = snapped.1;
     }
     (best_start, best_end.max(best_start))
 }
@@ -286,18 +360,27 @@ pub fn extract_spans(
 
     // Keep the strongest focus for each record. Several direct, bridge, and
     // neighborhood anchors can point at the same turn/file; their evidence is
-    // unioned here rather than spending budget on duplicate excerpts.
+    // unioned here rather than spending budget on duplicate excerpts. Two foci
+    // of one long record stay separate when their windows cannot overlap.
     let mut unique: Vec<SpanAnchor> = Vec::new();
     for anchor in anchors {
         if anchor.score <= 0.0 {
             continue;
         }
-        if let Some(old) = unique
-            .iter_mut()
-            .find(|old| old.record_index == anchor.record_index)
-        {
+        let any_focus = anchor.normalized_start == 0 && anchor.normalized_end <= 1;
+        let existing = unique.iter().position(|old| {
+            old.record_index == anchor.record_index
+                && (any_focus
+                    || (old.normalized_start == 0 && old.normalized_end <= 1)
+                    || (old.normalized_start < anchor.normalized_end
+                        && anchor.normalized_start < old.normalized_end))
+        });
+        if let Some(position) = existing {
+            let old = &mut unique[position];
+            let old_any_focus = old.normalized_start == 0 && old.normalized_end <= 1;
             if anchor.score > old.score
                 || (anchor.score == old.score && anchor.normalized_start < old.normalized_start)
+                || (old_any_focus && !any_focus)
             {
                 *old = *anchor;
             }
@@ -377,6 +460,13 @@ pub fn extract_spans(
         let Some(span) = extract_one(engine, anchor, allocation) else {
             continue;
         };
+        if chosen.iter().any(|(_, existing, _)| {
+            existing.record_index == span.record_index
+                && span.byte_start < existing.byte_end
+                && existing.byte_start < span.byte_end
+        }) {
+            continue;
+        }
         let cost = estimate_tokens(&span.text) + fixed;
         if cost <= remaining {
             remaining -= cost;
@@ -445,6 +535,68 @@ pub fn extract_spans(
 mod tests {
     use super::*;
     use crate::model::RecordInput;
+
+    #[test]
+    fn line_densities_recompute_after_model_changes() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "target".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "zzzzzzzzzz\nfocus Zebraxylophone\naaaaaaaaaa".into(),
+        });
+        let before = line_densities(&engine, &engine.records[0]).as_ref().clone();
+        engine.append_record(RecordInput {
+            id: "filler".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "zzzzzzzzzz zzzzzzzzzz zzzzzzzzzz zzzzzzzzzz".into(),
+        });
+        let after = line_densities(&engine, &engine.records[0]);
+        assert_ne!(before, *after);
+    }
+
+    #[test]
+    fn tight_budget_window_prefers_token_clean_boundaries() {
+        let mut engine = SpanEngine::new();
+        let text = "alpha beta gamma delta serial QX-9317 omega epsilon zeta";
+        engine.append_record(RecordInput {
+            id: "r".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: text.into(),
+        });
+        let pos = engine.records[0].normalized.find("qx-9317").unwrap();
+        let span = extract_one(
+            &engine,
+            SpanAnchor {
+                record_index: 0,
+                normalized_start: pos,
+                normalized_end: pos + "qx-9317".len(),
+                score: 1.0,
+                bridge: false,
+            },
+            12,
+        )
+        .unwrap();
+        let start_prev = text[..span.byte_start].chars().last();
+        let end_next = text[span.byte_end..].chars().next();
+        let start_clean = span.byte_start == 0
+            || start_prev.is_some_and(|c| c.is_whitespace() || c.is_ascii_punctuation());
+        let end_clean = span.byte_end == text.len()
+            || end_next.is_none()
+            || end_next.is_some_and(|c| c.is_whitespace() || c.is_ascii_punctuation());
+        assert!(start_clean, "mid-word start in {:?}", span.text);
+        assert!(end_clean, "mid-word end in {:?}", span.text);
+        assert!(estimate_tokens(&span.text) <= 12);
+        assert!(text.contains(&span.text));
+    }
 
     #[test]
     fn extraction_is_verbatim_and_bounded() {

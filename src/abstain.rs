@@ -288,23 +288,39 @@ pub fn evaluate_abstention(
         }
     }
     let forced_fragmented = !forced_missing.is_empty();
+    let strong_nonascii_explanation = strong_nonascii_copy
+        && coverage_ratio >= 0.14
+        && explained_bits >= 10.0
+        && coverage_islands <= 4;
+    let weak_nonascii_explanation = strong_nonascii_copy
+        && explained_bits >= 5.0
+        && rare_coverage >= 0.08
+        && contiguous_coverage >= 0.18
+        && coverage_islands <= 3;
     let strong_local_explanation = (coverage_ratio >= 0.32
         && rare_coverage >= 0.38
         && contiguous_coverage >= 0.30
         && coverage_islands <= 4)
-        || (strong_nonascii_copy && coverage_ratio >= 0.08 && coverage_islands <= 4);
-    let verdict = if fragmented_rare_token
-        || forced_fragmented
-        || ((central_missing_span || missing_rare_ratio >= 0.25) && !strong_local_explanation)
+        || (explained_bits >= 20.0
+            && rare_coverage >= 0.10
+            && contiguous_coverage >= 0.24
+            && coverage_islands <= 3)
+        || strong_nonascii_explanation;
+    let verdict = if forced_fragmented
+        || ((fragmented_rare_token || central_missing_span || missing_rare_ratio >= 0.25)
+            && !strong_local_explanation
+            && !weak_nonascii_explanation)
     {
         Verdict::Abstain
-    } else if (strong_nonascii_copy && coverage_ratio >= 0.08)
+    } else if strong_local_explanation
         || (coverage_ratio >= 0.28 && rare_coverage >= 0.55)
         || (coverage_ratio >= 0.52 && rare_coverage >= 0.42)
         || coverage_ratio >= 0.38
     {
         Verdict::Grounded
-    } else if coverage_ratio >= 0.08 || rare_coverage >= 0.12 {
+    } else if strong_nonascii_copy && !strong_nonascii_explanation && !weak_nonascii_explanation {
+        Verdict::Abstain
+    } else if weak_nonascii_explanation || coverage_ratio >= 0.08 || rare_coverage >= 0.12 {
         Verdict::Partial
     } else {
         Verdict::Abstain
@@ -343,5 +359,21 @@ mod tests {
         );
         assert_eq!(report.verdict, Verdict::Abstain);
         assert!(!report.missing_spans.is_empty());
+    }
+
+    #[test]
+    fn incidental_nonascii_coverage_below_floor_abstains() {
+        let query = "未記録の惑星会議はどこですか";
+        let len = query.len();
+        let bits = vec![2.0f32; len + 1];
+        let mut covered = vec![false; len + 1];
+        for (index, byte) in covered.iter_mut().enumerate().take(len) {
+            *byte = index % 5 == 0;
+        }
+        let total_bits: f64 = (0..len).map(|index| f64::from(bits[index])).sum();
+        let report =
+            evaluate_abstention(query, query, &bits, &covered, total_bits * 0.136, &[], true);
+        assert!((report.coverage_ratio - 0.136).abs() < 0.002);
+        assert_eq!(report.verdict, Verdict::Abstain);
     }
 }

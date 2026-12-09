@@ -527,7 +527,7 @@ fn codebase(code_dir: &Path) -> BenchResult<()> {
                 .to_lowercase()
                 .contains(&needle.to_lowercase());
         let ok = if *answerable {
-            found && output.estimated_tokens <= 500
+            found && output.verdict != Verdict::Abstain && output.estimated_tokens <= 500
         } else {
             output.verdict != Verdict::Grounded && output.estimated_tokens <= 500
         };

@@ -214,7 +214,34 @@ fn extend_match(
         query_start = qprev;
         record_start = rprev;
     }
-    Some((query_start, query_end, record_start, record_end))
+
+    while query_start < query_end {
+        let Some((qc, qwidth)) = next_char(query, query_start) else {
+            break;
+        };
+        if !qc.is_whitespace() {
+            break;
+        }
+        let Some((_, rwidth)) = next_char(record, record_start) else {
+            break;
+        };
+        query_start += qwidth;
+        record_start += rwidth;
+    }
+    while query_end > query_start {
+        let Some((qc, qprev)) = previous_char(query, query_end) else {
+            break;
+        };
+        if !qc.is_whitespace() {
+            break;
+        }
+        let Some((_, rprev)) = previous_char(record, record_end) else {
+            break;
+        };
+        query_end = qprev;
+        record_end = rprev;
+    }
+    (query_start < query_end).then_some((query_start, query_end, record_start, record_end))
 }
 
 fn static_gain(analysis: &QueryAnalysis, matches: &[MatchedRange]) -> f64 {
@@ -300,6 +327,69 @@ fn merge_separator_bridged_matches(
         }
     }
     *matches = out;
+}
+
+fn clip_to_uncovered(
+    mut item: MatchedRange,
+    priors: &[MatchedRange],
+    analysis: &QueryAnalysis,
+) -> Option<MatchedRange> {
+    let mut intervals = vec![(item.query_start, item.query_end)];
+    for prior in priors {
+        let mut next = Vec::new();
+        for (start, end) in intervals {
+            let overlap_start = start.max(prior.query_start);
+            let overlap_end = end.min(prior.query_end);
+            if overlap_start >= overlap_end {
+                next.push((start, end));
+                continue;
+            }
+            if start < overlap_start {
+                next.push((start, overlap_start));
+            }
+            if overlap_end < end {
+                next.push((overlap_end, end));
+            }
+        }
+        intervals = next;
+        if intervals.is_empty() {
+            return None;
+        }
+    }
+    if intervals.len() == 1 && intervals[0] == (item.query_start, item.query_end) {
+        return Some(item);
+    }
+
+    let original_length = (item.query_end - item.query_start).max(1) as f64;
+    let copy_total = item.copy_cost_per_byte * original_length;
+    let mut best: Option<(usize, usize, f64)> = None;
+    for (start, end) in intervals {
+        let length = end.saturating_sub(start);
+        if length == 0 {
+            continue;
+        }
+        let weight = analysis.bits(start, end) - copy_total;
+        let replace = best.is_none_or(|(best_start, best_end, best_weight)| {
+            weight > best_weight || (weight == best_weight && end - start > best_end - best_start)
+        });
+        if replace {
+            best = Some((start, end, weight));
+        }
+    }
+    let (start, end, weight) = best?;
+    if weight <= 0.0 {
+        return None;
+    }
+    let length = (end - start).max(1) as f64;
+    let query_trim_start = start - item.query_start;
+    let query_trim_end = item.query_end - end;
+    item.query_start = start;
+    item.query_end = end;
+    item.record_start = item.record_start.checked_add(query_trim_start)?;
+    item.record_end = item.record_end.checked_sub(query_trim_end)?;
+    item.copy_cost_per_byte = copy_total / length;
+    item.weight = weight;
+    Some(item)
 }
 
 pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
@@ -391,13 +481,10 @@ pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis)
                 .then(a.query_start.cmp(&b.query_start))
                 .then(a.record_start.cmp(&b.record_start))
         });
-        let mut matches = Vec::new();
+        let mut matches: Vec<MatchedRange> = Vec::new();
         for item in grouped {
-            let overlaps_prior = matches.iter().any(|prior: &MatchedRange| {
-                item.query_start < prior.query_end && prior.query_start < item.query_end
-            });
-            if !overlaps_prior {
-                matches.push(item);
+            if let Some(clipped) = clip_to_uncovered(item, &matches, analysis) {
+                matches.push(clipped);
             }
         }
 
@@ -778,32 +865,82 @@ fn bridge_strings(
     filtered.into_iter().map(|(_, text)| text).collect()
 }
 
-fn best_span_anchors(anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
-    anchors
-        .iter()
-        .filter_map(|anchor| {
-            let best = anchor.matches.iter().max_by(|a, b| {
-                a.weight
-                    .total_cmp(&b.weight)
-                    .then((a.query_end - a.query_start).cmp(&(b.query_end - b.query_start)))
-            })?;
-            Some(SpanAnchor {
+/// A long record can hold several disjoint evidence islands, and the line
+/// window grown around one of them never reaches an island hundreds of bytes
+/// away. A distant match therefore gets its own discounted focus. Short
+/// records are excluded because widening already reaches everything in them.
+const MULTI_FOCUS_MIN_RECORD_BYTES: usize = 1024;
+const MULTI_FOCUS_GAP_BYTES: usize = 512;
+const MULTI_FOCUS_DISCOUNT: f64 = 0.6;
+
+fn is_any_focus(anchor: &SpanAnchor) -> bool {
+    anchor.normalized_start == 0 && anchor.normalized_end <= 1
+}
+
+fn best_match(anchor: &SelectedAnchor) -> Option<&MatchedRange> {
+    anchor.matches.iter().max_by(|a, b| {
+        a.weight
+            .total_cmp(&b.weight)
+            .then((a.query_end - a.query_start).cmp(&(b.query_end - b.query_start)))
+    })
+}
+
+fn focus_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
+    let mut out = Vec::new();
+    for anchor in anchors {
+        let Some(best) = best_match(anchor) else {
+            continue;
+        };
+        out.push(SpanAnchor {
+            record_index: anchor.record_index,
+            normalized_start: best.record_start,
+            normalized_end: best.record_end,
+            score: anchor.gain,
+            bridge: anchor.bridge,
+        });
+        let long_record = engine
+            .record(anchor.record_index)
+            .is_some_and(|record| record.normalized.len() >= MULTI_FOCUS_MIN_RECORD_BYTES);
+        if !long_record {
+            continue;
+        }
+        let mut distant: Option<&MatchedRange> = None;
+        for item in &anchor.matches {
+            if item.record_start == best.record_start && item.record_end == best.record_end {
+                continue;
+            }
+            let separate = item.record_end + MULTI_FOCUS_GAP_BYTES <= best.record_start
+                || best.record_end + MULTI_FOCUS_GAP_BYTES <= item.record_start;
+            if !separate {
+                continue;
+            }
+            let replace = distant.is_none_or(|current| item.weight > current.weight);
+            if replace {
+                distant = Some(item);
+            }
+        }
+        if let Some(distant) = distant {
+            out.push(SpanAnchor {
                 record_index: anchor.record_index,
-                normalized_start: best.record_start,
-                normalized_end: best.record_end,
-                score: anchor.gain,
+                normalized_start: distant.record_start,
+                normalized_end: distant.record_end,
+                score: anchor.gain * MULTI_FOCUS_DISCOUNT,
                 bridge: anchor.bridge,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
 fn diffused_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<SpanAnchor> {
     fn add(out: &mut Vec<SpanAnchor>, item: SpanAnchor) {
-        if let Some(old) = out
-            .iter_mut()
-            .find(|old| old.record_index == item.record_index)
-        {
+        if let Some(old) = out.iter_mut().find(|old| {
+            old.record_index == item.record_index
+                && (is_any_focus(old)
+                    || is_any_focus(&item)
+                    || (old.normalized_start < item.normalized_end
+                        && item.normalized_start < old.normalized_end))
+        }) {
             // Local evidence pulses superpose. Keeping the nonempty direct
             // focus preserves exact extraction while the summed affinity lets
             // converging neighbors outrank isolated coincidences.
@@ -823,7 +960,7 @@ fn diffused_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec
     }
 
     let mut out = Vec::new();
-    for item in best_span_anchors(anchors) {
+    for item in focus_span_anchors(engine, anchors) {
         add(&mut out, item);
     }
     for anchor in anchors {
@@ -1009,7 +1146,10 @@ fn fragmented_ascii_tokens(
                         } else {
                             &analysis.normalized[byte_start..byte_end]
                         };
-                        if !out.iter().any(|old| old == piece) {
+                        let identifier_like = piece.chars().any(|c| {
+                            c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '-')
+                        });
+                        if identifier_like && !out.iter().any(|old| old == piece) {
                             out.push(piece.to_owned());
                         }
                     }
@@ -1200,5 +1340,105 @@ mod tests {
         let engine = engine_fixture();
         let output = search(&engine, "What is the Xylophonezebra ZX-8888?", 500);
         assert_ne!(output.verdict, crate::abstain::Verdict::Grounded);
+    }
+
+    #[test]
+    fn adjacent_rare_tokens_both_count_as_covered() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "adjacent".into(),
+            source: "memory".into(),
+            timestamp_epoch: Some(1),
+            timestamp_label: None,
+            session_id: Some("s".into()),
+            text: "Zebraxylophone QX-9317".into(),
+        });
+        let output = search(&engine, "Zebraxylophone QX-9317", 500);
+        assert_eq!(output.verdict, crate::abstain::Verdict::Grounded);
+        assert!(
+            !output
+                .missing_spans
+                .iter()
+                .any(|span| span.eq_ignore_ascii_case("qx-9317")),
+            "QX-9317 was reported missing: {:?}",
+            output.missing_spans
+        );
+    }
+
+    #[test]
+    fn alpha_vector_parser_query_is_grounded() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "code".into(),
+            source: "synthetic".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "fn parse_alpha_vector() -> Result<AlphaVector, ParseError>".into(),
+        });
+        let output = search(&engine, "Which function parses AlphaVector?", 500);
+        assert_eq!(output.verdict, crate::abstain::Verdict::Grounded);
+    }
+
+    #[test]
+    fn answerable_japanese_query_remains_grounded() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "ja".into(),
+            source: "synthetic".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "日本語の README が説明する決定論的な検索エンジンは ChronoResonance です。これは長い対話向けの検索エンジンです。".into(),
+        });
+        let output = search(
+            &engine,
+            "日本語の README が説明する決定論的な検索エンジンは？",
+            500,
+        );
+        assert_eq!(output.verdict, crate::abstain::Verdict::Grounded);
+    }
+
+    #[test]
+    fn interleaved_append_search_matches_batch_after_final_append() {
+        let inputs = vec![
+            RecordInput {
+                id: "target".into(),
+                source: "memory".into(),
+                timestamp_epoch: Some(1),
+                timestamp_label: None,
+                session_id: Some("s".into()),
+                text: "intro line\nAlice keeps Zebraxylophone QX-9317 here\ncommon closing line"
+                    .into(),
+            },
+            RecordInput {
+                id: "filler".into(),
+                source: "memory".into(),
+                timestamp_epoch: Some(2),
+                timestamp_label: None,
+                session_id: Some("s".into()),
+                text: "common closing line common closing line common closing line".into(),
+            },
+        ];
+        let mut interleaved = SpanEngine::new();
+        interleaved.append_record(inputs[0].clone());
+        let _ = search(&interleaved, "Where is Zebraxylophone QX-9317?", 500);
+        interleaved.append_record(inputs[1].clone());
+        let interleaved_output = search(&interleaved, "Where is Zebraxylophone QX-9317?", 500);
+
+        let mut batch = SpanEngine::new();
+        batch.append_batch(inputs);
+        let batch_output = search(&batch, "Where is Zebraxylophone QX-9317?", 500);
+
+        assert_eq!(interleaved_output.verdict, batch_output.verdict);
+        assert_eq!(interleaved_output.rendered, batch_output.rendered);
+        assert_eq!(interleaved_output.spans.len(), batch_output.spans.len());
+        for (left, right) in interleaved_output.spans.iter().zip(&batch_output.spans) {
+            assert_eq!(left.record_id, right.record_id);
+            assert_eq!(left.byte_start, right.byte_start);
+            assert_eq!(left.byte_end, right.byte_end);
+            assert_eq!(left.text, right.text);
+            assert_eq!(left.score.to_bits(), right.score.to_bits());
+        }
     }
 }

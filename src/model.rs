@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 /// Dependency-free deterministic hasher used only for in-memory tables.
 #[derive(Default)]
@@ -69,7 +69,7 @@ pub struct Record {
     pub offset_map: Vec<(usize, usize)>,
     /// Original-byte offsets of line starts.
     pub line_starts: Vec<usize>,
-    pub(crate) line_density_cache: OnceLock<Vec<f64>>,
+    pub(crate) line_density_cache: Mutex<Option<(u64, Arc<Vec<f64>>)>>,
 }
 
 impl Record {
@@ -342,6 +342,7 @@ pub struct SpanEngine {
     pub records: Vec<Record>,
     pub model: ContextModel,
     pub seeds: SeedIndex,
+    pub(crate) model_version: u64,
 }
 
 impl SpanEngine {
@@ -350,6 +351,7 @@ impl SpanEngine {
     }
 
     pub fn append_record(&mut self, input: RecordInput) -> usize {
+        self.model_version = self.model_version.wrapping_add(1);
         let normalized = normalize_text(&input.text);
         self.model.append_normalized(&normalized.text);
         self.model.push_record_boundary();
@@ -372,7 +374,7 @@ impl SpanEngine {
             normalized: normalized.text,
             offset_map: normalized.offset_map,
             line_starts,
-            line_density_cache: OnceLock::new(),
+            line_density_cache: Mutex::new(None),
         });
         record_id
     }
@@ -437,6 +439,10 @@ impl SpanEngine {
                 }
             }
         }
+    }
+
+    pub fn model_version(&self) -> u64 {
+        self.model_version
     }
 
     pub fn query_surprisal_bits(&self, query: &str) -> Vec<f64> {
