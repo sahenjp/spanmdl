@@ -245,6 +245,13 @@ fn snap_window_boundaries(
     focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
+    start = char_floor(text, start);
+    end = char_ceil(text, end).min(text.len());
+    if start >= end {
+        return (start, start);
+    }
+    let focus_start = char_floor(text, focus_start).clamp(start, end);
+    let focus_end = char_ceil(text, focus_end).clamp(focus_start, end);
     if let Some((run_start, run_end)) = atom_range_containing_cut(text, start) {
         if run_end <= focus_start && run_end < end {
             start = run_end;
@@ -279,8 +286,8 @@ fn trim_centered_window_to_budget(
     if best_start >= best_end {
         return (best_start, best_start);
     }
-    let focus_start = focus_start.clamp(best_start, best_end);
-    let focus_end = focus_end.clamp(focus_start, best_end);
+    let focus_start = char_floor(text, focus_start).clamp(best_start, best_end);
+    let focus_end = char_ceil(text, focus_end).clamp(focus_start, best_end);
     while best_end > best_start && estimate_tokens(&text[best_start..best_end]) > token_budget {
         if best_end <= best_start + 1 {
             return (best_start, best_start);
@@ -324,6 +331,13 @@ fn bounded_sentence_window(
     focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
+    let start = char_floor(text, start);
+    let end = char_ceil(text, end).min(text.len());
+    if start >= end {
+        return (start, start);
+    }
+    let focus_start = char_floor(text, focus_start).clamp(start, end);
+    let focus_end = char_ceil(text, focus_end).clamp(focus_start, end);
     if estimate_tokens(&text[start..end]) <= token_budget {
         return (start, end);
     }
@@ -443,6 +457,10 @@ fn extract_one(
             anchor.normalized_start.min(record.text.len()),
             anchor.normalized_end.min(record.text.len()),
         ));
+    let original_start = char_floor(&record.text, original_start);
+    let original_end = char_ceil(&record.text, original_end)
+        .min(record.text.len())
+        .max(original_start);
     let start_line = line_index_at(record, original_start);
     let end_line = line_index_at(record, original_end.saturating_sub(1).max(original_start));
     let mut left = start_line;
@@ -1390,6 +1408,47 @@ mod tests {
                 span.text
             );
             assert!(engine.records[span.record_index].text.contains(&span.text));
+        }
+    }
+
+    #[test]
+    fn utf8_multibyte_focus_boundaries_never_panic() {
+        for token_budget in [10, 500] {
+            let mut engine = SpanEngine::new();
+            let text =
+                "プロジェクト設定の更新手順を説明します。詳細な手順はここに記録されています。";
+            engine.append_record(RecordInput {
+                id: format!("ja-{token_budget}"),
+                source: "docs/ja".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: text.into(),
+            });
+            let anchor = SpanAnchor {
+                record_index: 0,
+                normalized_start: 0,
+                normalized_end: 1,
+                score: 1.0,
+                bridge: false,
+                adds_query_bytes: true,
+            };
+            let span = extract_one(&engine, anchor, token_budget)
+                .expect("multibyte focus should produce a span");
+            assert!(text.is_char_boundary(span.byte_start));
+            assert!(text.is_char_boundary(span.byte_end));
+            assert!(span.text.starts_with('プ'));
+            assert!(text.contains(&span.text));
+
+            let spans = extract_spans(&engine, &[anchor], token_budget);
+            if token_budget == 500 {
+                assert!(!spans.is_empty());
+            }
+            for span in spans {
+                assert!(text.is_char_boundary(span.byte_start));
+                assert!(text.is_char_boundary(span.byte_end));
+                assert!(text.contains(&span.text));
+            }
         }
     }
 }

@@ -1709,6 +1709,7 @@ fn fragmented_ascii_tokens(
         .map(|(start, c)| (start, start + c.len_utf8(), c))
         .collect();
     let mut out = Vec::new();
+    let mut novel_lowercase_candidates: Vec<(String, usize, usize)> = Vec::new();
     let mut start: Option<usize> = None;
     for index in 0..=chars.len() {
         let token_char = index < chars.len() && {
@@ -1799,23 +1800,35 @@ fn fragmented_ascii_tokens(
                             c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '-')
                         });
                         // Novel technical vocabulary is often entirely lowercase
-                        // (`hypervisor`, `ontology`). A long token the corpus never
-                        // spells out costs far more bits per byte than a recorded
-                        // one, so an unexplained lowercase token is unrecorded
-                        // evidence too. Pure surprisal: no word list involved.
+                        // (`hypervisor`, `ontology`). Ordinary verbs can be absent
+                        // from terse source text, so require corroboration from two
+                        // independent lowercase terms or one long term with zero
+                        // exact overlap. Pure surprisal: no word list involved.
                         let novel_lowercase = trust_lowercase_surprisal
                             && !identifier_like
                             && length >= 8
                             && bits_per_byte >= 3.2
                             && piece.chars().all(|c| c.is_ascii_lowercase());
-                        if (identifier_like || novel_lowercase)
-                            && !out.iter().any(|old| old == piece)
-                        {
+                        if identifier_like && !out.iter().any(|old| old == piece) {
                             out.push(piece.to_owned());
+                        } else if novel_lowercase {
+                            novel_lowercase_candidates.push((piece.to_owned(), length, best));
                         }
                     }
                 }
             }
+        }
+    }
+    let corroborated = novel_lowercase_candidates
+        .iter()
+        .map(|(piece, _, _)| piece.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        >= 2;
+    for (piece, length, best) in novel_lowercase_candidates {
+        let strong_singleton = length >= 10 && best == 0;
+        if (corroborated || strong_singleton) && !out.iter().any(|old| old == &piece) {
+            out.push(piece);
         }
     }
     out
@@ -2386,10 +2399,10 @@ mod tests {
             "Explain the quantum hypervisor ontology compiler",
             500,
         );
-        assert_ne!(
+        assert_eq!(
             invented.verdict,
-            crate::abstain::Verdict::Grounded,
-            "unrecorded lowercase terms were over-grounded: {:?}",
+            crate::abstain::Verdict::Abstain,
+            "unrecorded lowercase terms did not cleanly abstain: {:?}",
             invented.missing_spans
         );
         assert!(
@@ -2399,6 +2412,47 @@ mod tests {
                 .any(|span| span == "hypervisor" || span == "ontology"),
             "novel lowercase terms missing from the abstention report: {:?}",
             invented.missing_spans
+        );
+    }
+
+    #[test]
+    fn ordinary_lowercase_verb_does_not_force_abstention() {
+        let mut engine = SpanEngine::new();
+        let filler = "Ordinary engineering notes discuss modules, extraction pipelines, \
+                      measurements, maintenance, and implementation details with enough \
+                      repeated prose to train the compression model. ";
+        engine.append_record(RecordInput {
+            id: "filler".into(),
+            source: "docs/filler".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: filler.repeat(5),
+        });
+        engine.append_record(RecordInput {
+            id: "packer".into(),
+            source: "src/packer.rs".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "which module micro extraction for the packer\npub mod packer {\n    pub fn micro_extraction() {}\n}\n"
+                .into(),
+        });
+        let query = "Which module performs micro extraction for the packer?";
+        let analysis = QueryAnalysis::new(&engine, query);
+        let candidates = retrieve_direct_candidates(&engine, &analysis);
+        let forced = fragmented_ascii_tokens(&engine, query, &analysis, &candidates);
+        assert!(
+            !forced.iter().any(|piece| piece == "performs"),
+            "ordinary verb was treated as novel technical evidence: {forced:?}"
+        );
+        let output = search(&engine, query, 500);
+        assert_ne!(
+            output.verdict,
+            crate::abstain::Verdict::Abstain,
+            "answerable codebase query abstained: missing={:?} rendered={}",
+            output.missing_spans,
+            output.rendered
         );
     }
 
