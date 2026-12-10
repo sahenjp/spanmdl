@@ -1,4 +1,4 @@
-use spanmdl::bench::run_bench;
+use spanmdl::bench::{export_locomo, run_bench};
 use spanmdl::cli::{run_index, run_search, run_search_index};
 use spanmdl::mcp::run_mcp;
 use std::path::PathBuf;
@@ -11,7 +11,8 @@ fn usage() {
            spanmdl index <path>... --out <file.spanmdl> [--json]\n\
            spanmdl search --index <file.spanmdl> --query <text> [--sync] [--budget N] [--json]\n\
            spanmdl mcp [--index <file.spanmdl>]\n\
-           spanmdl bench [--code-dir DIR] [--data-dir DIR]"
+           spanmdl bench [--code-dir DIR] [--data-dir DIR] [--medium-limit N] [--compare-bm25]\n\
+           spanmdl export-locomo --data <locomo10.json> --budget N --out <path.jsonl> [--limit K]"
     );
 }
 
@@ -128,6 +129,8 @@ fn main() {
         "bench" => {
             let mut code_dir = PathBuf::from(".");
             let mut data_dir = PathBuf::from("data");
+            let mut medium_limit = 100usize;
+            let mut compare_bm25 = false;
             let mut index = 1usize;
             while index < args.len() {
                 match args[index].as_str() {
@@ -143,11 +146,56 @@ fn main() {
                             data_dir = PathBuf::from(value);
                         }
                     }
+                    "--medium-limit" => {
+                        index += 1;
+                        medium_limit = args
+                            .get(index)
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(100);
+                    }
+                    "--compare-bm25" => compare_bm25 = true,
                     flag => return_error(format!("unknown bench flag {flag}")),
                 }
                 index += 1;
             }
-            run_bench(&code_dir, &data_dir).map_err(|error| error.to_string())
+            run_bench(&code_dir, &data_dir, medium_limit, compare_bm25)
+                .map_err(|error| error.to_string())
+        }
+        "export-locomo" => {
+            let mut data: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut budget: Option<usize> = None;
+            let mut limit: Option<usize> = None;
+            let mut index = 1usize;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--data" => {
+                        index += 1;
+                        data = args.get(index).map(PathBuf::from);
+                    }
+                    "--out" => {
+                        index += 1;
+                        out = args.get(index).map(PathBuf::from);
+                    }
+                    "--budget" => {
+                        index += 1;
+                        budget = args.get(index).and_then(|value| value.parse().ok());
+                    }
+                    "--limit" => {
+                        index += 1;
+                        limit = args.get(index).and_then(|value| value.parse().ok());
+                    }
+                    flag => return_error(format!("unknown export-locomo flag {flag}")),
+                }
+                index += 1;
+            }
+            let (Some(data), Some(out), Some(budget)) = (data, out, budget) else {
+                usage();
+                std::process::exit(2);
+            };
+            export_locomo(&data, budget, &out, limit)
+                .map(|rows| println!("[Export] rows={rows} out={}", out.display()))
+                .map_err(|error| error.to_string())
         }
         "--help" | "-h" | "help" => {
             usage();

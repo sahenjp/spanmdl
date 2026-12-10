@@ -8,6 +8,7 @@ pub struct SpanAnchor {
     pub normalized_end: usize,
     pub score: f64,
     pub bridge: bool,
+    pub adds_query_bytes: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,6 +96,116 @@ fn char_ceil(text: &str, mut byte: usize) -> usize {
         byte += 1;
     }
     byte
+}
+
+pub(crate) fn matched_local_window_text(
+    record: &Record,
+    focus_start: usize,
+    focus_end: usize,
+) -> String {
+    let text = record.normalized.as_str();
+    if text.is_empty() {
+        return String::new();
+    }
+    const WINDOW_CONTEXT_BYTES: usize = 96;
+    if text.len() <= 2 * WINDOW_CONTEXT_BYTES {
+        return text.trim().to_owned();
+    }
+    let focus_start = focus_start.min(text.len());
+    let focus_end = focus_end.min(text.len()).max(focus_start);
+    let center = (focus_start + focus_end) / 2;
+    let mut start = center.saturating_sub(WINDOW_CONTEXT_BYTES);
+    let mut end = (center + WINDOW_CONTEXT_BYTES).min(text.len());
+    if end == text.len() {
+        start = end.saturating_sub(2 * WINDOW_CONTEXT_BYTES);
+    } else if start == 0 {
+        end = (2 * WINDOW_CONTEXT_BYTES).min(text.len());
+    }
+    start = char_floor(text, start);
+    end = char_ceil(text, end);
+    text[start..end].trim().to_owned()
+}
+
+fn character_bigrams(text: &str) -> FastMap<(char, char), usize> {
+    let mut out = FastMap::default();
+    let mut previous: Option<char> = None;
+    for c in text.chars() {
+        if let Some(left) = previous {
+            *out.entry((left, c)).or_insert(0) += 1;
+        }
+        previous = Some(c);
+    }
+    out
+}
+
+pub(crate) fn character_bigram_overlap(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let left = character_bigrams(a);
+    let right = character_bigrams(b);
+    let left_total: usize = left.values().sum();
+    let right_total: usize = right.values().sum();
+    if left_total == 0 || right_total == 0 {
+        return 0.0;
+    }
+    let intersection: usize = left
+        .iter()
+        .map(|(key, count)| (*count).min(right.get(key).copied().unwrap_or(0)))
+        .sum();
+    intersection as f64 / left_total.min(right_total) as f64
+}
+
+fn first_difference_byte(a: &str, b: &str) -> Option<usize> {
+    for ((left_index, left), (_, right)) in a.char_indices().zip(b.char_indices()) {
+        if left != right {
+            return Some(left_index);
+        }
+    }
+    (a.len() != b.len()).then_some(a.len().min(b.len()))
+}
+
+pub(crate) fn near_duplicate_window_texts(
+    left_record: &Record,
+    left_focus: (usize, usize),
+    left: &str,
+    right_record: &Record,
+    right_focus: (usize, usize),
+    right: &str,
+) -> bool {
+    if left_record.source != right_record.source || left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    if let Some(first_difference) =
+        first_difference_byte(&left_record.normalized, &right_record.normalized)
+    {
+        let focus_end = left_focus.1.min(right_focus.1);
+        if first_difference >= focus_end {
+            return false;
+        }
+    }
+    character_bigram_overlap(left, right) >= 0.85
+}
+
+pub(crate) fn near_duplicate_focus_windows(
+    left_record: &Record,
+    left_focus: (usize, usize),
+    right_record: &Record,
+    right_focus: (usize, usize),
+) -> bool {
+    let left = matched_local_window_text(left_record, left_focus.0, left_focus.1);
+    let right = matched_local_window_text(right_record, right_focus.0, right_focus.1);
+    near_duplicate_window_texts(
+        left_record,
+        left_focus,
+        &left,
+        right_record,
+        right_focus,
+        &right,
+    )
 }
 
 fn atom_char(c: char) -> bool {
@@ -571,7 +682,7 @@ pub fn extract_spans(
     // evidence, not several: pick the highest-scoring twin (earliest record on
     // a tie) before focus merging so duplicated log lines cannot crowd out
     // distinct evidence whatever order the anchors arrive in.
-    let mut representative: FastMap<&str, (f64, usize)> = FastMap::default();
+    let mut representative: FastMap<&str, (f64, usize, bool)> = FastMap::default();
     for anchor in anchors {
         if anchor.score <= 0.0 {
             continue;
@@ -579,11 +690,15 @@ pub fn extract_spans(
         let Some(record) = engine.record(anchor.record_index) else {
             continue;
         };
-        let entry = representative
-            .entry(record.normalized.as_str())
-            .or_insert((anchor.score, anchor.record_index));
+        let entry = representative.entry(record.normalized.as_str()).or_insert((
+            anchor.score,
+            anchor.record_index,
+            anchor.adds_query_bytes,
+        ));
+        entry.2 |= anchor.adds_query_bytes;
         if anchor.score > entry.0 || (anchor.score == entry.0 && anchor.record_index < entry.1) {
-            *entry = (anchor.score, anchor.record_index);
+            entry.0 = anchor.score;
+            entry.1 = anchor.record_index;
         }
     }
     let mut unique: Vec<SpanAnchor> = Vec::new();
@@ -594,12 +709,17 @@ pub fn extract_spans(
         let Some(record) = engine.record(anchor.record_index) else {
             continue;
         };
-        if representative
-            .get(record.normalized.as_str())
-            .is_some_and(|(_, representative_index)| *representative_index != anchor.record_index)
-        {
+        let Some((_, representative_index, representative_adds)) =
+            representative.get(record.normalized.as_str())
+        else {
+            continue;
+        };
+        if *representative_index != anchor.record_index {
             continue;
         }
+        let mut effective_anchor = *anchor;
+        effective_anchor.adds_query_bytes |= *representative_adds;
+        let anchor = &effective_anchor;
         let any_focus = anchor.normalized_start == 0 && anchor.normalized_end <= 1;
         let existing = unique.iter().position(|old| {
             old.record_index == anchor.record_index
@@ -611,15 +731,71 @@ pub fn extract_spans(
         if let Some(position) = existing {
             let old = &mut unique[position];
             let old_any_focus = old.normalized_start == 0 && old.normalized_end <= 1;
+            let merged_adds_query_bytes = old.adds_query_bytes || anchor.adds_query_bytes;
             if anchor.score > old.score
                 || (anchor.score == old.score && anchor.normalized_start < old.normalized_start)
                 || (old_any_focus && !any_focus)
             {
                 *old = *anchor;
             }
+            old.adds_query_bytes = merged_adds_query_bytes;
         } else {
             unique.push(*anchor);
         }
+    }
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    let mut duplicate_order: Vec<usize> = (0..unique.len()).collect();
+    duplicate_order.sort_by(|&a, &b| {
+        unique[b]
+            .score
+            .total_cmp(&unique[a].score)
+            .then(unique[a].record_index.cmp(&unique[b].record_index))
+    });
+    let mut suppressed = vec![false; unique.len()];
+    let mut kept: Vec<usize> = Vec::new();
+    for index in duplicate_order {
+        let anchor = unique[index];
+        let mut duplicate = false;
+        if !anchor.adds_query_bytes {
+            if let Some(record) = engine.record(anchor.record_index) {
+                let anchor_focus = if anchor.normalized_start == 0 && anchor.normalized_end <= 1 {
+                    (0, record.normalized.len())
+                } else {
+                    (anchor.normalized_start, anchor.normalized_end)
+                };
+                for &other_index in &kept {
+                    let other = unique[other_index];
+                    let Some(other_record) = engine.record(other.record_index) else {
+                        continue;
+                    };
+                    let other_focus = if other.normalized_start == 0 && other.normalized_end <= 1 {
+                        (0, other_record.normalized.len())
+                    } else {
+                        (other.normalized_start, other.normalized_end)
+                    };
+                    if near_duplicate_focus_windows(record, anchor_focus, other_record, other_focus)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if duplicate {
+            suppressed[index] = true;
+        } else {
+            kept.push(index);
+        }
+    }
+    if suppressed.iter().any(|suppressed| *suppressed) {
+        unique = unique
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, anchor)| (!suppressed[index]).then_some(anchor))
+            .collect();
     }
     if unique.is_empty() {
         return Vec::new();
@@ -890,6 +1066,7 @@ mod tests {
                 normalized_end: pos + "qx-9317".len(),
                 score: 1.0,
                 bridge: false,
+                adds_query_bytes: true,
             },
             12,
         )
@@ -905,6 +1082,92 @@ mod tests {
         assert!(end_clean, "mid-word end in {:?}", span.text);
         assert!(estimate_tokens(&span.text) <= 12);
         assert!(text.contains(&span.text));
+    }
+
+    #[test]
+    fn near_duplicate_log_windows_with_distinct_timestamps_are_suppressed() {
+        let mut engine = SpanEngine::new();
+        let texts = [
+            "[2024-01-01 10:00] error NX-4411: flux capacitor calibration failed",
+            "[2024-02-03 12:00] error NX-4411: flux capacitor calibration failed",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            engine.append_record(RecordInput {
+                id: format!("dup{index}"),
+                source: "memory/logs".into(),
+                timestamp_epoch: Some(index as i64),
+                timestamp_label: None,
+                session_id: Some("logs".into()),
+                text: (*text).into(),
+            });
+        }
+        let anchors: Vec<_> = (0..texts.len())
+            .map(|record_index| {
+                let pos = engine.records[record_index]
+                    .normalized
+                    .find("error nx-4411")
+                    .unwrap();
+                SpanAnchor {
+                    record_index,
+                    normalized_start: pos,
+                    normalized_end: pos + "error nx-4411".len(),
+                    score: 10.0 - record_index as f64,
+                    bridge: false,
+                    adds_query_bytes: false,
+                }
+            })
+            .collect();
+        let spans = extract_spans(&engine, &anchors, 300);
+        let duplicates = spans
+            .iter()
+            .filter(|span| span.text.contains("flux capacitor calibration failed"))
+            .count();
+        assert!(
+            duplicates <= 1,
+            "near-duplicate timestamped logs were not suppressed: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn near_duplicate_suppression_preserves_prefix_fork_state_values() {
+        let mut engine = SpanEngine::new();
+        let texts = [
+            "service_port = 8080\nworker_count = 4",
+            "service_port = 9090\nworker_count = 4",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            engine.append_record(RecordInput {
+                id: format!("cfg{index}"),
+                source: "memory/config".into(),
+                timestamp_epoch: Some(index as i64 + 1),
+                timestamp_label: None,
+                session_id: Some(format!("cfg{index}")),
+                text: (*text).into(),
+            });
+        }
+        let anchors: Vec<_> = (0..texts.len())
+            .map(|record_index| {
+                let pos = engine.records[record_index]
+                    .normalized
+                    .find("service_port")
+                    .unwrap();
+                SpanAnchor {
+                    record_index,
+                    normalized_start: pos,
+                    normalized_end: pos + "service_port".len(),
+                    score: 10.0 - record_index as f64,
+                    bridge: false,
+                    adds_query_bytes: false,
+                }
+            })
+            .collect();
+        let spans = extract_spans(&engine, &anchors, 300);
+        for needle in ["8080", "9090"] {
+            assert!(
+                spans.iter().any(|span| span.text.contains(needle)),
+                "state value {needle} was incorrectly suppressed: {spans:?}"
+            );
+        }
     }
 
     #[test]
@@ -927,6 +1190,7 @@ mod tests {
                 normalized_end: pos + "zebraxylophone".len(),
                 score: 1.0,
                 bridge: false,
+                adds_query_bytes: true,
             }],
             60,
         );

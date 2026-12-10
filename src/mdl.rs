@@ -5,11 +5,12 @@ use crate::model::{
     TIMESTAMP_POSITION_FLAG,
 };
 use crate::span::{
-    compact_header_enabled, extract_spans, render_group_header, sort_spans_for_render,
-    ExtractedSpan, SpanAnchor,
+    compact_header_enabled, extract_spans, matched_local_window_text, near_duplicate_window_texts,
+    render_group_header, sort_spans_for_render, ExtractedSpan, SpanAnchor,
 };
 use serde::Serialize;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const ALPHA: f64 = 0.18;
 const MAX_QUERY_SEEDS: usize = 24;
@@ -173,6 +174,7 @@ pub(crate) struct SelectedAnchor {
     pub gain: f64,
     pub bridge: bool,
     pub focus_override: Option<(usize, usize)>,
+    pub adds_query_bytes: bool,
 }
 
 fn next_char(text: &str, position: usize) -> Option<(char, usize)> {
@@ -862,6 +864,118 @@ fn covers_complete_token(normalized: &str, start: usize, end: usize) -> bool {
     false
 }
 
+fn matched_text_focus(
+    matches: &[MatchedRange],
+    fallback: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    matches
+        .iter()
+        .filter(|item| !item.timestamp)
+        .max_by(|a, b| {
+            a.weight
+                .total_cmp(&b.weight)
+                .then((a.query_end - a.query_start).cmp(&(b.query_end - b.query_start)))
+        })
+        .map(|item| (item.record_start, item.record_end))
+        .or(fallback)
+}
+
+fn adds_new_query_bytes(candidate: &Candidate, covered: &[bool]) -> bool {
+    candidate.matches.iter().any(|item| {
+        (item.query_start..item.query_end).any(|byte| !covered.get(byte).copied().unwrap_or(false))
+    })
+}
+
+fn exact_duplicate_selected(
+    engine: &SpanEngine,
+    anchors: &[SelectedAnchor],
+    record_index: usize,
+) -> bool {
+    anchors.iter().any(|anchor| {
+        engine
+            .record(anchor.record_index)
+            .zip(engine.record(record_index))
+            .is_some_and(|(chosen, current)| chosen.normalized == current.normalized)
+    })
+}
+
+type WindowCache = FastMap<(usize, usize, usize), Rc<str>>;
+
+fn cached_matched_window(
+    engine: &SpanEngine,
+    cache: &mut WindowCache,
+    record_index: usize,
+    focus: (usize, usize),
+) -> Option<Rc<str>> {
+    let key = (record_index, focus.0, focus.1);
+    if let Some(window) = cache.get(&key) {
+        return Some(window.clone());
+    }
+    let record = engine.record(record_index)?;
+    let window: Rc<str> = matched_local_window_text(record, focus.0, focus.1).into();
+    cache.insert(key, window.clone());
+    Some(window)
+}
+
+fn near_duplicate_selected(
+    engine: &SpanEngine,
+    candidate: &Candidate,
+    anchors: &[SelectedAnchor],
+    covered: &[bool],
+    window_cache: &mut WindowCache,
+) -> bool {
+    if adds_new_query_bytes(candidate, covered) {
+        return false;
+    }
+    let Some(record) = engine.record(candidate.record_index) else {
+        return false;
+    };
+    let Some(focus) = matched_text_focus(&candidate.matches, candidate.associative_focus) else {
+        return false;
+    };
+    let Some(window) = cached_matched_window(engine, window_cache, candidate.record_index, focus)
+    else {
+        return false;
+    };
+    anchors.iter().any(|anchor| {
+        let Some(other) = engine.record(anchor.record_index) else {
+            return false;
+        };
+        let Some(other_focus) = matched_text_focus(&anchor.matches, anchor.focus_override) else {
+            return false;
+        };
+        let Some(other_window) =
+            cached_matched_window(engine, window_cache, anchor.record_index, other_focus)
+        else {
+            return false;
+        };
+        near_duplicate_window_texts(record, focus, &window, other, other_focus, &other_window)
+    })
+}
+
+fn absorb_candidate_coverage(
+    analysis: &QueryAnalysis,
+    candidate: &Candidate,
+    residual: &mut [f64],
+    covered: &mut [bool],
+) {
+    for item in &candidate.matches {
+        // A fragment inside a longer identifier does not counterfactually
+        // explain that identifier. It still contributes coverage, but it
+        // suppresses far less residual uncertainty than a complete token
+        // or phrase copy.
+        let complete =
+            covers_complete_token(&analysis.normalized, item.query_start, item.query_end);
+        let retention = if complete { ALPHA } else { 0.68 };
+        for byte in item.query_start..item.query_end {
+            let initial = residual[byte];
+            let reduced = retention * initial + (1.0 - retention) * item.copy_cost_per_byte;
+            residual[byte] = initial.min(reduced);
+            covered[byte] = true;
+        }
+    }
+}
+
 pub(crate) fn select_anchors(
     engine: &SpanEngine,
     analysis: &QueryAnalysis,
@@ -908,12 +1022,7 @@ pub(crate) fn select_anchors(
                 + neighborhood_gain[index]
                 + candidate.associative_gain
                 + candidate.pair_gain;
-            if anchors.iter().any(|anchor: &SelectedAnchor| {
-                engine
-                    .record(anchor.record_index)
-                    .zip(engine.record(candidate.record_index))
-                    .is_some_and(|(chosen, current)| chosen.normalized == current.normalized)
-            }) {
+            if exact_duplicate_selected(engine, &anchors, candidate.record_index) {
                 gain = 0.0;
             }
             let replace = best.is_none_or(|(best_index, best_gain)| {
@@ -931,27 +1040,80 @@ pub(crate) fn select_anchors(
         }
         chosen[index] = true;
         let candidate = &candidates[index];
-        for item in &candidate.matches {
-            // A fragment inside a longer identifier does not counterfactually
-            // explain that identifier. It still contributes coverage, but it
-            // suppresses far less residual uncertainty than a complete token
-            // or phrase copy.
-            let complete =
-                covers_complete_token(&analysis.normalized, item.query_start, item.query_end);
-            let retention = if complete { ALPHA } else { 0.68 };
-            for byte in item.query_start..item.query_end {
-                let initial = residual[byte];
-                let reduced = retention * initial + (1.0 - retention) * item.copy_cost_per_byte;
-                residual[byte] = initial.min(reduced);
-                covered[byte] = true;
-            }
-        }
+        let adds_query_bytes = adds_new_query_bytes(candidate, &covered);
+        absorb_candidate_coverage(analysis, candidate, &mut residual, &mut covered);
         anchors.push(SelectedAnchor {
             record_index: candidate.record_index,
             matches: candidate.matches.iter().copied().take(5).collect(),
             gain,
             bridge,
             focus_override: candidate.associative_focus,
+            adds_query_bytes,
+        });
+    }
+
+    let mut window_cache = WindowCache::default();
+    let primary_gain_floor = anchors
+        .iter()
+        .map(|anchor| anchor.gain)
+        .filter(|gain| gain.is_finite() && *gain > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    while anchors.len() < max_anchors {
+        let mut best: Option<(usize, f64)> = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if chosen[index]
+                || exact_duplicate_selected(engine, &anchors, candidate.record_index)
+                || (candidate.static_gain <= 0.0 && candidate.associative_gain <= 0.0)
+                || near_duplicate_selected(engine, candidate, &anchors, &covered, &mut window_cache)
+            {
+                continue;
+            }
+            let base_gain = marginal_gain(analysis, candidate, &residual)
+                + 0.60 * candidate.static_gain
+                + neighborhood_gain[index]
+                + candidate.associative_gain
+                + candidate.pair_gain;
+            if base_gain <= 0.0 {
+                continue;
+            }
+            let source_count = anchors
+                .iter()
+                .filter(|anchor| {
+                    engine
+                        .record(anchor.record_index)
+                        .zip(engine.record(candidate.record_index))
+                        .is_some_and(|(selected, current)| selected.source == current.source)
+                })
+                .count() as f64;
+            let source_saturation = 1.0 / (1.0 + source_count).powf(1.35);
+            let mut gain = 0.55 * base_gain * source_saturation;
+            if primary_gain_floor.is_finite() {
+                gain = gain.min(primary_gain_floor * 0.95);
+            }
+            if gain <= 0.0 {
+                continue;
+            }
+            let replace = best.is_none_or(|(best_index, best_gain)| {
+                gain > best_gain
+                    || (gain == best_gain
+                        && candidate.record_index < candidates[best_index].record_index)
+            });
+            if replace {
+                best = Some((index, gain));
+            }
+        }
+        let Some((index, gain)) = best else { break };
+        chosen[index] = true;
+        let candidate = &candidates[index];
+        let adds_query_bytes = adds_new_query_bytes(candidate, &covered);
+        absorb_candidate_coverage(analysis, candidate, &mut residual, &mut covered);
+        anchors.push(SelectedAnchor {
+            record_index: candidate.record_index,
+            matches: candidate.matches.iter().copied().take(5).collect(),
+            gain,
+            bridge,
+            focus_override: candidate.associative_focus,
+            adds_query_bytes,
         });
     }
     (anchors, residual, covered)
@@ -1189,6 +1351,7 @@ fn focus_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<Sp
                     normalized_end: end,
                     score: anchor.gain,
                     bridge: anchor.bridge,
+                    adds_query_bytes: anchor.adds_query_bytes,
                 });
             }
             continue;
@@ -1199,6 +1362,7 @@ fn focus_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<Sp
             normalized_end: best.record_end,
             score: anchor.gain,
             bridge: anchor.bridge,
+            adds_query_bytes: anchor.adds_query_bytes,
         });
         let long_record = engine
             .record(anchor.record_index)
@@ -1228,6 +1392,7 @@ fn focus_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec<Sp
                 normalized_end: distant.record_end,
                 score: anchor.gain * MULTI_FOCUS_DISCOUNT,
                 bridge: anchor.bridge,
+                adds_query_bytes: anchor.adds_query_bytes,
             });
         }
     }
@@ -1256,6 +1421,7 @@ fn diffused_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec
                 old.bridge = item.bridge;
             }
             old.bridge |= item.bridge;
+            old.adds_query_bytes |= item.adds_query_bytes;
         } else {
             out.push(item);
         }
@@ -1285,6 +1451,7 @@ fn diffused_span_anchors(engine: &SpanEngine, anchors: &[SelectedAnchor]) -> Vec
                         normalized_end,
                         score: anchor.gain * decay,
                         bridge: anchor.bridge,
+                        adds_query_bytes: false,
                     },
                 );
             }
@@ -2258,6 +2425,77 @@ mod tests {
         assert_eq!(weakest_render_span_position(&spans), Some(2));
         spans.remove(2);
         assert_eq!(weakest_render_span_position(&spans), Some(1));
+    }
+
+    #[test]
+    fn corroboration_fill_uses_positive_low_gain_candidates_after_residual_saturation() {
+        let mut engine = SpanEngine::new();
+        for (id, source, text) in [
+            ("primary", "memory/primary", "zebraxylophone"),
+            (
+                "corroboration",
+                "memory/corroboration",
+                "zebraxylophone corroborates the same evidence",
+            ),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: source.into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: text.into(),
+            });
+        }
+        let analysis = QueryAnalysis::new(&engine, "zebraxylophone");
+        let query_end = analysis.normalized.len();
+        let primary_bits = analysis.bits(0, query_end);
+        let candidates = vec![
+            Candidate {
+                record_index: 0,
+                matches: vec![MatchedRange {
+                    query_start: 0,
+                    query_end,
+                    record_start: 0,
+                    record_end: query_end,
+                    copy_cost_per_byte: 0.1,
+                    weight: primary_bits,
+                    timestamp: false,
+                }],
+                static_gain: 8.0,
+                associative_gain: 0.0,
+                associative_focus: None,
+                pair_gain: 0.0,
+            },
+            Candidate {
+                record_index: 1,
+                matches: vec![MatchedRange {
+                    query_start: 0,
+                    query_end,
+                    record_start: 0,
+                    record_end: query_end,
+                    copy_cost_per_byte: 8.0,
+                    weight: 0.01,
+                    timestamp: false,
+                }],
+                static_gain: 0.01,
+                associative_gain: 0.0,
+                associative_focus: None,
+                pair_gain: 0.0,
+            },
+        ];
+        let (anchors, _, _) = select_anchors(&engine, &analysis, &candidates, 4, false);
+        assert_eq!(
+            anchors.len(),
+            2,
+            "positive-gain corroboration was left unused: {anchors:?}"
+        );
+        assert_eq!(anchors[0].record_index, 0);
+        assert_eq!(anchors[1].record_index, 1);
+        assert!(
+            anchors[1].gain < 0.01,
+            "corroboration must stay below primary evidence gain: {anchors:?}"
+        );
     }
 
     #[test]
