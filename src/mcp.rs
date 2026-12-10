@@ -1,9 +1,9 @@
-use crate::cli::{ingest_paths, IngestStats};
 use crate::mdl::search;
 use crate::model::{RecordInput, SpanEngine};
+use crate::store::IndexStore;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn result(id: Value, value: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"result":value}).to_string()
@@ -79,158 +79,236 @@ fn paths_from_arguments(arguments: &Value) -> Vec<PathBuf> {
     paths
 }
 
-fn call_tool(engine: &mut SpanEngine, id: Value, params: &Value) -> String {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let empty = json!({});
-    let arguments = params.get("arguments").unwrap_or(&empty);
-    match name {
-        "spanmdl_index_path" => {
-            let paths = paths_from_arguments(arguments);
-            if paths.is_empty() {
-                return error(id, -32602, "spanmdl_index_path requires path or paths");
-            }
-            match ingest_paths(engine, &paths) {
-                Ok(stats) => tool_text(
-                    id,
-                    serde_json::to_value(stats).unwrap_or_else(|_| json!({})),
-                ),
-                Err(message) => error(id, -32000, message),
-            }
+/// JSON-RPC 2.0 server state. The store is authoritative: it is loaded from the
+/// optional `--index` file on startup, kept in step with every successful
+/// `spanmdl_index_path`/`spanmdl_append`, and written back atomically so a
+/// restart resumes exactly where the previous process stopped.
+pub struct McpServer {
+    engine: SpanEngine,
+    store: IndexStore,
+    index_path: Option<PathBuf>,
+}
+
+impl McpServer {
+    pub fn new(index_path: Option<PathBuf>) -> Result<Self, String> {
+        let store = match index_path.as_deref() {
+            Some(path) if path.exists() => IndexStore::load(path)?,
+            _ => IndexStore::default(),
+        };
+        let engine = store.build_engine();
+        Ok(Self {
+            engine,
+            store,
+            index_path,
+        })
+    }
+
+    pub fn index_path(&self) -> Option<&Path> {
+        self.index_path.as_deref()
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.store.records.len()
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        match self.index_path.as_deref() {
+            Some(path) => self.store.save(path),
+            None => Ok(()),
         }
-        "spanmdl_append" => {
-            let Some(text) = arguments.get("text").and_then(Value::as_str) else {
-                return error(id, -32602, "spanmdl_append requires text");
-            };
-            let index = engine.records.len();
-            let fallback_id = format!("mcp-{index}");
-            let record_id = arguments
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(&fallback_id);
-            let timestamp_epoch = match arguments.get("timestamp_epoch") {
-                None | Some(Value::Null) => None,
-                Some(value) => {
-                    let Some(timestamp) = value.as_i64() else {
-                        return error(id, -32602, "timestamp_epoch must be a JSON integer");
-                    };
-                    Some(timestamp)
+    }
+
+    fn rebuild(&mut self) {
+        self.engine = self.store.build_engine();
+    }
+
+    fn call_tool(&mut self, id: Value, params: &Value) -> String {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let empty = json!({});
+        let arguments = params.get("arguments").unwrap_or(&empty);
+        match name {
+            "spanmdl_index_path" => {
+                let paths = paths_from_arguments(arguments);
+                if paths.is_empty() {
+                    return error(id, -32602, "spanmdl_index_path requires path or paths");
                 }
-            };
-            engine.append_record(RecordInput {
-                id: record_id.to_owned(),
-                source: arguments
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or("mcp")
-                    .to_owned(),
-                timestamp_epoch,
-                timestamp_label: arguments
-                    .get("timestamp_label")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                session_id: arguments
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                text: text.to_owned(),
-            });
-            tool_text(
-                id,
-                json!({"record_index":index,"records":engine.records.len()}),
-            )
-        }
-        "spanmdl_search" => {
-            let Some(query) = arguments.get("query").and_then(Value::as_str) else {
-                return error(id, -32602, "spanmdl_search requires query");
-            };
-            let budget = match arguments.get("budget") {
-                None | Some(Value::Null) => 2000usize,
-                Some(value) => {
-                    let Some(raw) = value.as_u64() else {
-                        return error(id, -32602, "budget must be a positive JSON integer");
-                    };
-                    if raw == 0 {
-                        return error(id, -32602, "budget must be at least 1");
+                match self.store.sync_paths(&paths) {
+                    Ok(stats) => {
+                        self.rebuild();
+                        if let Err(message) = self.persist() {
+                            return error(id, -32000, message);
+                        }
+                        let bytes: usize = self
+                            .store
+                            .records
+                            .iter()
+                            .map(|record| record.text.len())
+                            .sum();
+                        tool_text(
+                            id,
+                            json!({
+                                "files": stats.added + stats.updated + stats.unchanged,
+                                "records": stats.total_records,
+                                "bytes": bytes,
+                                "added": stats.added,
+                                "updated": stats.updated,
+                                "removed": stats.removed,
+                                "unchanged": stats.unchanged,
+                                "elapsed_ms": stats.elapsed_ms,
+                                "persisted": self.index_path.is_some(),
+                            }),
+                        )
                     }
-                    let Ok(budget) = usize::try_from(raw) else {
-                        return error(id, -32602, "budget is too large");
-                    };
-                    budget
+                    Err(message) => error(id, -32000, message),
                 }
-            };
-            tool_text(
+            }
+            "spanmdl_append" => {
+                let Some(text) = arguments.get("text").and_then(Value::as_str) else {
+                    return error(id, -32602, "spanmdl_append requires text");
+                };
+                let index = self.engine.records.len();
+                let fallback_id = format!("mcp-{index}");
+                let record_id = arguments
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&fallback_id);
+                let timestamp_epoch = match arguments.get("timestamp_epoch") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let Some(timestamp) = value.as_i64() else {
+                            return error(id, -32602, "timestamp_epoch must be a JSON integer");
+                        };
+                        Some(timestamp)
+                    }
+                };
+                let record = RecordInput {
+                    id: record_id.to_owned(),
+                    source: arguments
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp")
+                        .to_owned(),
+                    timestamp_epoch,
+                    timestamp_label: arguments
+                        .get("timestamp_label")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    session_id: arguments
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    text: text.to_owned(),
+                };
+                self.store.records.push(record.clone());
+                self.engine.append_record(record);
+                if let Err(message) = self.persist() {
+                    return error(id, -32000, message);
+                }
+                tool_text(
+                    id,
+                    json!({
+                        "record_index":index,
+                        "records":self.engine.records.len(),
+                        "persisted":self.index_path.is_some(),
+                    }),
+                )
+            }
+            "spanmdl_search" => {
+                let Some(query) = arguments.get("query").and_then(Value::as_str) else {
+                    return error(id, -32602, "spanmdl_search requires query");
+                };
+                let budget = match arguments.get("budget") {
+                    None | Some(Value::Null) => 2000usize,
+                    Some(value) => {
+                        let Some(raw) = value.as_u64() else {
+                            return error(id, -32602, "budget must be a positive JSON integer");
+                        };
+                        if raw == 0 {
+                            return error(id, -32602, "budget must be at least 1");
+                        }
+                        let Ok(budget) = usize::try_from(raw) else {
+                            return error(id, -32602, "budget is too large");
+                        };
+                        budget
+                    }
+                };
+                tool_text(
+                    id,
+                    serde_json::to_value(search(&self.engine, query, budget))
+                        .unwrap_or_else(|_| json!({})),
+                )
+            }
+            "spanmdl_status" => tool_text(
                 id,
-                serde_json::to_value(search(engine, query, budget)).unwrap_or_else(|_| json!({})),
-            )
+                json!({
+                    "records":self.engine.records.len(),
+                    "seed_postings":self.engine.seeds.posting_count(),
+                    "seed_keys":self.engine.seeds.key_count(),
+                    "context_entries":self.engine.model.entry_count(),
+                    "model_chars":self.engine.model.total_chars(),
+                    "memory_estimate_bytes":self.engine.memory_estimate_bytes(),
+                    "tracked_files":self.store.manifest.len(),
+                    "roots":self.store.roots,
+                    "index_path":self.index_path.as_ref().map(|path| path.display().to_string()),
+                }),
+            ),
+            _ => error(id, -32601, format!("unknown tool {name}")),
         }
-        "spanmdl_status" => tool_text(
-            id,
-            json!({
-                "records":engine.records.len(),
-                "seed_postings":engine.seeds.posting_count(),
-                "seed_keys":engine.seeds.key_count(),
-                "context_entries":engine.model.entry_count(),
-                "model_chars":engine.model.total_chars(),
-                "memory_estimate_bytes":engine.memory_estimate_bytes(),
-                "ingest":IngestStats{files:0,records:engine.records.len(),bytes:0,skipped:0},
-            }),
-        ),
-        _ => error(id, -32601, format!("unknown tool {name}")),
+    }
+
+    pub fn handle_message(&mut self, line: &str) -> Option<String> {
+        let message = match serde_json::from_str::<Value>(line) {
+            Ok(message) => message,
+            Err(parse) => return Some(error(Value::Null, -32700, parse.to_string())),
+        };
+        if !message.is_object() {
+            return Some(error(Value::Null, -32600, "request must be a JSON object"));
+        }
+        let notification = message.get("id").is_none();
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return (!notification).then(|| error(id, -32600, "jsonrpc must be exactly 2.0"));
+        }
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return (!notification).then(|| error(id, -32600, "request requires a method string"));
+        };
+        let response = match method {
+            "initialize" => Some(result(
+                id,
+                json!({
+                    "protocolVersion":"2024-11-05",
+                    "capabilities":{"tools":{"listChanged":false}},
+                    "serverInfo":{"name":"spanmdl","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )),
+            "notifications/initialized" | "initialized" => None,
+            "tools/list" => Some(result(id, tools_list())),
+            "tools/call" => {
+                let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                Some(self.call_tool(id, &params))
+            }
+            "ping" => Some(result(id, json!({}))),
+            _ if !notification => Some(error(id, -32601, format!("unknown method {method}"))),
+            _ => None,
+        };
+        if notification {
+            None
+        } else {
+            response
+        }
     }
 }
 
-fn handle_message(engine: &mut SpanEngine, line: &str) -> Option<String> {
-    let message = match serde_json::from_str::<Value>(line) {
-        Ok(message) => message,
-        Err(parse) => return Some(error(Value::Null, -32700, parse.to_string())),
-    };
-    if !message.is_object() {
-        return Some(error(Value::Null, -32600, "request must be a JSON object"));
-    }
-    let notification = message.get("id").is_none();
-    let id = message.get("id").cloned().unwrap_or(Value::Null);
-    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return (!notification).then(|| error(id, -32600, "jsonrpc must be exactly 2.0"));
-    }
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return (!notification).then(|| error(id, -32600, "request requires a method string"));
-    };
-    let response = match method {
-        "initialize" => Some(result(
-            id,
-            json!({
-                "protocolVersion":"2024-11-05",
-                "capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"spanmdl","version":env!("CARGO_PKG_VERSION")}
-            }),
-        )),
-        "notifications/initialized" | "initialized" => None,
-        "tools/list" => Some(result(id, tools_list())),
-        "tools/call" => {
-            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-            Some(call_tool(engine, id, &params))
-        }
-        "ping" => Some(result(id, json!({}))),
-        _ if !notification => Some(error(id, -32601, format!("unknown method {method}"))),
-        _ => None,
-    };
-    if notification {
-        None
-    } else {
-        response
-    }
-}
-
-pub fn run_mcp() -> Result<(), String> {
+pub fn run_mcp(index_path: Option<PathBuf>) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout());
-    let mut engine = SpanEngine::new();
+    let mut server = McpServer::new(index_path)?;
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_message(&mut engine, &line) {
+        if let Some(response) = server.handle_message(&line) {
             writeln!(stdout, "{response}").map_err(|error| error.to_string())?;
             stdout.flush().map_err(|error| error.to_string())?;
         }
@@ -241,6 +319,7 @@ pub fn run_mcp() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn error_code(response: &str) -> i64 {
         serde_json::from_str::<Value>(response).unwrap()["error"]["code"]
@@ -258,44 +337,77 @@ mod tests {
         .to_string()
     }
 
+    fn append_call(id: usize, text: &str) -> String {
+        json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "method":"tools/call",
+            "params":{"name":"spanmdl_append","arguments":{
+                "text":text,
+                "id":"memory-1",
+                "source":"memory/logs",
+                "session_id":"s1"
+            }}
+        })
+        .to_string()
+    }
+
+    fn structured(response: &str) -> Value {
+        serde_json::from_str::<Value>(response).unwrap()["result"]["structuredContent"].clone()
+    }
+
+    fn temp_index(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("spanmdl-mcp-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create temp dir");
+        directory.join("index.spanmdl")
+    }
+
     #[test]
     fn parse_error_gets_jsonrpc_error_response() {
-        let mut engine = SpanEngine::new();
-        let response = handle_message(&mut engine, "{not json").expect("parse error response");
+        let mut server = McpServer::new(None).expect("server");
+        let response = server
+            .handle_message("{not json")
+            .expect("parse error response");
         assert_eq!(error_code(&response), -32700);
     }
 
     #[test]
     fn notification_produces_no_response() {
-        let mut engine = SpanEngine::new();
-        assert!(handle_message(&mut engine, r#"{"jsonrpc":"2.0","method":"ping"}"#).is_none());
-        assert!(handle_message(
-            &mut engine,
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
-        )
-        .is_none());
+        let mut server = McpServer::new(None).expect("server");
+        assert!(server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"ping"}"#)
+            .is_none());
+        assert!(server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none());
     }
 
     #[test]
     fn non_jsonrpc_2_request_is_invalid() {
-        let mut engine = SpanEngine::new();
+        let mut server = McpServer::new(None).expect("server");
         for version in [json!("1.0"), json!(2.0), Value::Null] {
             let request = json!({"jsonrpc":version,"id":1,"method":"ping"}).to_string();
-            let response = handle_message(&mut engine, &request).expect("invalid request response");
+            let response = server
+                .handle_message(&request)
+                .expect("invalid request response");
             assert_eq!(error_code(&response), -32600);
         }
     }
 
     #[test]
     fn search_budget_must_be_positive_integer() {
-        let mut engine = SpanEngine::new();
+        let mut server = McpServer::new(None).expect("server");
         for budget in [json!(0), json!("500"), json!(-1), json!(1.5)] {
-            let response = handle_message(&mut engine, &search_call(9, budget))
+            let response = server
+                .handle_message(&search_call(9, budget))
                 .expect("invalid params response");
             assert_eq!(error_code(&response), -32602);
         }
-        let response =
-            handle_message(&mut engine, &search_call(9, json!(1))).expect("valid search response");
+        let response = server
+            .handle_message(&search_call(9, json!(1)))
+            .expect("valid search response");
         assert!(serde_json::from_str::<Value>(&response)
             .unwrap()
             .get("result")
@@ -304,7 +416,7 @@ mod tests {
 
     #[test]
     fn append_timestamp_must_be_integer_when_present() {
-        let mut engine = SpanEngine::new();
+        let mut server = McpServer::new(None).expect("server");
         for timestamp in [json!("123"), json!(1.5)] {
             let request = json!({
                 "jsonrpc":"2.0",
@@ -313,7 +425,9 @@ mod tests {
                 "params":{"name":"spanmdl_append","arguments":{"text":"hello","timestamp_epoch":timestamp}}
             })
             .to_string();
-            let response = handle_message(&mut engine, &request).expect("invalid params response");
+            let response = server
+                .handle_message(&request)
+                .expect("invalid params response");
             assert_eq!(error_code(&response), -32602);
         }
         let request = json!({
@@ -323,10 +437,125 @@ mod tests {
             "params":{"name":"spanmdl_append","arguments":{"text":"hello","timestamp_epoch":123}}
         })
         .to_string();
-        let response = handle_message(&mut engine, &request).expect("valid append response");
+        let response = server
+            .handle_message(&request)
+            .expect("valid append response");
         assert!(serde_json::from_str::<Value>(&response)
             .unwrap()
             .get("result")
             .is_some());
+    }
+
+    #[test]
+    fn persistent_index_survives_a_restart() {
+        let index_path = temp_index("restart");
+        {
+            let mut server = McpServer::new(Some(index_path.clone())).expect("first instance");
+            let response = server
+                .handle_message(&append_call(
+                    1,
+                    "Alice keeps her Zebraxylophone serial QX-9317.",
+                ))
+                .expect("append response");
+            let payload = structured(&response);
+            assert_eq!(payload["persisted"], json!(true));
+            assert_eq!(payload["records"], json!(1));
+        }
+        assert!(index_path.exists(), "index file was not written");
+
+        let mut server = McpServer::new(Some(index_path.clone())).expect("second instance");
+        assert_eq!(server.record_count(), 1);
+        let request = json!({
+            "jsonrpc":"2.0",
+            "id":7,
+            "method":"tools/call",
+            "params":{"name":"spanmdl_search","arguments":{"query":"Where is the Zebraxylophone QX-9317?","budget":500}}
+        })
+        .to_string();
+        let response = server.handle_message(&request).expect("search response");
+        let payload = structured(&response);
+        let spans = payload["spans"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !spans.is_empty(),
+            "reloaded index lost the record: {payload}"
+        );
+        assert!(
+            spans.iter().any(|span| span["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Zebraxylophone"))),
+            "reloaded span text missing: {payload}"
+        );
+        assert!(payload["rendered"]
+            .as_str()
+            .is_some_and(|rendered| rendered.contains("Zebraxylophone")));
+    }
+
+    #[test]
+    fn index_path_tool_persists_and_reuses_untouched_files() {
+        let directory =
+            std::env::temp_dir().join(format!("spanmdl-mcp-{}-sync", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create temp dir");
+        fs::write(
+            directory.join("notes.txt"),
+            "The bronze ledger records serial NX-4411.",
+        )
+        .expect("fixture");
+        // The index lives outside the tracked root so it never indexes itself.
+        let index_directory = directory.with_extension("index");
+        let _ = fs::remove_dir_all(&index_directory);
+        fs::create_dir_all(&index_directory).expect("create index dir");
+        let index_path = index_directory.join("index.spanmdl");
+
+        let index_call = json!({
+            "jsonrpc":"2.0",
+            "id":5,
+            "method":"tools/call",
+            "params":{"name":"spanmdl_index_path","arguments":{"path":directory.display().to_string()}}
+        })
+        .to_string();
+
+        let mut server = McpServer::new(Some(index_path.clone())).expect("first instance");
+        let response = server.handle_message(&index_call).expect("index response");
+        let first = structured(&response);
+        assert_eq!(first["added"], json!(1));
+        assert_eq!(first["records"], json!(1));
+        let response = server.handle_message(&index_call).expect("index response");
+        let second = structured(&response);
+        assert_eq!(second["unchanged"], json!(1));
+        assert_eq!(second["added"], json!(0));
+        assert_eq!(second["records"], json!(1));
+        drop(server);
+
+        let mut reloaded = McpServer::new(Some(index_path.clone())).expect("second instance");
+        assert_eq!(reloaded.record_count(), 1);
+        assert_eq!(reloaded.index_path(), Some(index_path.as_path()));
+        let status = json!({
+            "jsonrpc":"2.0",
+            "id":8,
+            "method":"tools/call",
+            "params":{"name":"spanmdl_status","arguments":{}}
+        })
+        .to_string();
+        let response = reloaded.handle_message(&status).expect("status response");
+        let payload = structured(&response);
+        assert_eq!(payload["records"], json!(1));
+        assert_eq!(payload["tracked_files"], json!(1));
+        assert_eq!(
+            payload["index_path"],
+            json!(index_path.display().to_string())
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn append_without_index_path_is_memory_only() {
+        let mut server = McpServer::new(None).expect("server");
+        let response = server
+            .handle_message(&append_call(3, "unrelated ledger line"))
+            .expect("append response");
+        let payload = structured(&response);
+        assert_eq!(payload["records"], json!(1));
+        assert_eq!(payload["persisted"], json!(false));
     }
 }

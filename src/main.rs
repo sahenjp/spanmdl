@@ -1,5 +1,5 @@
 use spanmdl::bench::run_bench;
-use spanmdl::cli::run_search;
+use spanmdl::cli::{run_index, run_search, run_search_index};
 use spanmdl::mcp::run_mcp;
 use std::path::PathBuf;
 
@@ -8,7 +8,9 @@ fn usage() {
         "spanmdl\n\
          USAGE:\n\
            spanmdl search <path>... --query <text> [--budget N] [--json]\n\
-           spanmdl mcp\n\
+           spanmdl index <path>... --out <file.spanmdl> [--json]\n\
+           spanmdl search --index <file.spanmdl> --query <text> [--sync] [--budget N] [--json]\n\
+           spanmdl mcp [--index <file.spanmdl>]\n\
            spanmdl bench [--code-dir DIR] [--data-dir DIR]"
     );
 }
@@ -25,6 +27,8 @@ fn main() {
             let mut query: Option<String> = None;
             let mut budget = 2000usize;
             let mut json = false;
+            let mut sync = false;
+            let mut index_path: Option<PathBuf> = None;
             let mut index = 1usize;
             while index < args.len() {
                 match args[index].as_str() {
@@ -39,6 +43,11 @@ fn main() {
                             .and_then(|value| value.parse().ok())
                             .unwrap_or(2000);
                     }
+                    "--index" => {
+                        index += 1;
+                        index_path = args.get(index).map(PathBuf::from);
+                    }
+                    "--sync" => sync = true,
                     "--json" => json = true,
                     flag if flag.starts_with("--") => {
                         return_error(format!("unknown search flag {flag}"));
@@ -47,13 +56,75 @@ fn main() {
                 }
                 index += 1;
             }
-            if paths.is_empty() || query.is_none() {
+            let Some(query) = query else {
+                usage();
+                std::process::exit(2);
+            };
+            match index_path {
+                Some(index_path) => {
+                    if !paths.is_empty() {
+                        return_error(
+                            "search accepts either <path>... or --index <file.spanmdl>".into(),
+                        );
+                    }
+                    run_search_index(&index_path, &query, budget, json, sync)
+                }
+                None => {
+                    if paths.is_empty() {
+                        usage();
+                        std::process::exit(2);
+                    }
+                    if sync {
+                        return_error("--sync requires --index <file.spanmdl>".into());
+                    }
+                    run_search(&paths, &query, budget, json)
+                }
+            }
+        }
+        "index" => {
+            let mut paths = Vec::new();
+            let mut out: Option<PathBuf> = None;
+            let mut json = false;
+            let mut index = 1usize;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--out" => {
+                        index += 1;
+                        out = args.get(index).map(PathBuf::from);
+                    }
+                    "--json" => json = true,
+                    flag if flag.starts_with("--") => {
+                        return_error(format!("unknown index flag {flag}"));
+                    }
+                    path => paths.push(PathBuf::from(path)),
+                }
+                index += 1;
+            }
+            let Some(out) = out else {
+                usage();
+                std::process::exit(2);
+            };
+            if paths.is_empty() {
                 usage();
                 std::process::exit(2);
             }
-            run_search(&paths, &query.unwrap_or_default(), budget, json)
+            run_index(&paths, &out, json)
         }
-        "mcp" => run_mcp(),
+        "mcp" => {
+            let mut index_path: Option<PathBuf> = None;
+            let mut index = 1usize;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--index" => {
+                        index += 1;
+                        index_path = args.get(index).map(PathBuf::from);
+                    }
+                    flag => return_error(format!("unknown mcp flag {flag}")),
+                }
+                index += 1;
+            }
+            run_mcp(index_path)
+        }
         "bench" => {
             let mut code_dir = PathBuf::from(".");
             let mut data_dir = PathBuf::from("data");

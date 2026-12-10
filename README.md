@@ -15,13 +15,14 @@ Instead, retrieval is built on online character-level information theory: an ord
 
 ## Architecture
 
-The engine is organized into five core modules:
+The engine is organized into six core modules:
 
 - `src/model.rs`: online order-3 UTF-8 character surprisal model and seed index. The model trains incrementally on incoming text and scores candidate positions by predictive surprise without any word-level segmentation.
 - `src/mdl.rs`: localized LZ77 pointer-cost counterfactual MDL scoring, residual-bit submodular selection, and a 2-hop surprisal bridge that recovers indirect evidence chains.
 - `src/span.rs`: chunkless dynamic verbatim span extraction. Spans are emitted as byte-exact slices of the original input; every returned span is verified verbatim.
 - `src/fork.rs`: zero-regex Prefix-Fork `[State Diff]` detection, which identifies state-changing updates inside ordered append-only streams.
 - `src/abstain.rs`: calibrated abstention gate. Queries with insufficient evidence return an explicit `missing_spans` signal instead of forced retrieval.
+- `src/store.rs`: persistent `.spanmdl` disk index. A `(size, mtime, FNV-1a content hash)` manifest makes index refreshes incremental, and saves go through a temporary sibling plus `rename` so an interrupted write never corrupts the previous index.
 
 ## Quickstart
 
@@ -37,10 +38,26 @@ Search one or more paths with a byte budget:
 target/release/spanmdl search <path>... --query "<query>" --budget 500
 ```
 
+Build or incrementally refresh a persistent index, then query it without re-walking untouched files:
+
+```
+target/release/spanmdl index <path>... --out corpus.spanmdl
+target/release/spanmdl search --index corpus.spanmdl --query "<query>" --budget 500
+target/release/spanmdl search --index corpus.spanmdl --query "<query>" --sync
+```
+
+`spanmdl index` reports `added`, `updated`, `removed`, `unchanged`, `records`, and the resulting file size; a second run over an untouched tree reports `unchanged` for every file and re-reads nothing.
+
 Run the stdio JSON-RPC 2.0 MCP server, which exposes `spanmdl_index_path`, `spanmdl_append`, `spanmdl_search`, and `spanmdl_status`:
 
 ```
 target/release/spanmdl mcp
+```
+
+Passing `--index <file.spanmdl>` loads that index on startup and writes it back atomically after every successful `spanmdl_index_path` or `spanmdl_append`, so a restarted server resumes with the same records:
+
+```
+target/release/spanmdl mcp --index corpus.spanmdl
 ```
 
 Run the benchmark suite:
@@ -116,7 +133,7 @@ Index latency p50/p95 was 670.212/761.722 ms. Engine memory p50/p95/max was 43.3
 
 ## Known limitations
 
-- The index is in-memory only. There is no persistent disk format yet, so indices must be rebuilt or re-appended on restart.
+- The persistent index stores records, not the trained model: `search --index` replays the stored records through the engine on every start (deterministically, bit-identical to a fresh ingest) rather than memory-mapping a serialized model.
 - Pure zero-overlap synonyms with no corpus co-occurrence cannot be resolved without semantic embeddings, which this engine deliberately does not use.
 - Token budgets use a built-in conservative token estimator rather than an exact model-specific BPE tokenizer, so reported budgets are approximations.
 - `LongMemEval-M` results are measured on the first-100-question prefix slice, not the full benchmark.

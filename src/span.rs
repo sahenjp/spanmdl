@@ -358,19 +358,171 @@ fn anchor_group_key(engine: &SpanEngine, anchor: &SpanAnchor) -> RenderGroupKey 
         .unwrap_or_default()
 }
 
-fn render_header_overhead(engine: &SpanEngine, record_index: usize) -> usize {
-    engine
-        .record(record_index)
-        .map(|record| {
-            estimate_tokens(&record.source)
-                + record
-                    .timestamp_label
-                    .as_deref()
-                    .map(estimate_tokens)
-                    .unwrap_or(0)
-                + 5
-        })
-        .unwrap_or(8)
+/// Token ceiling for one compact group header, brackets and newline included.
+///
+/// A full `[source | timestamp_label]` banner costs ~30 tokens on dialogue
+/// corpora whose `source` is `corpus/session_id`; at `budget_tokens <= 800`
+/// that header eats more than every span body it introduces. The compact form
+/// keeps a deterministic short tag (plus a date only when it fits) under this
+/// ceiling while the span record still carries the full `source`, `session_id`,
+/// `timestamp_label`, and `line_start..line_end` bounds.
+pub const COMPACT_HEADER_TOKEN_CAP: usize = 6;
+
+pub fn compact_header_enabled(budget_tokens: usize) -> bool {
+    budget_tokens <= 800
+}
+
+fn ascii_alnum_runs(text: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if c.is_ascii_alphanumeric() {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            runs.push(&text[begin..index]);
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(&text[begin..]);
+    }
+    runs
+}
+
+fn last_path_segment(text: &str) -> &str {
+    text.rsplit(['/', '\\'])
+        .map(str::trim)
+        .find(|segment| !segment.is_empty())
+        .unwrap_or_else(|| text.trim())
+}
+
+fn digit_runs(text: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if c.is_ascii_digit() {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            runs.push(&text[begin..index]);
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(&text[begin..]);
+    }
+    runs
+}
+
+/// Short deterministic group tag: the trailing path segment of `source` (the
+/// same string the render groups on), falling back to `session_id`. Long
+/// segments collapse to their leading alphanumeric run or, when that still
+/// costs too many tokens, to run initials.
+fn compact_group_tag(source: &str, session_id: Option<&str>) -> String {
+    let raw = match last_path_segment(source) {
+        segment if !segment.is_empty() => segment,
+        _ => session_id.map(str::trim).unwrap_or_default(),
+    };
+    let segment = last_path_segment(raw);
+    if segment.is_empty() {
+        return String::from("?");
+    }
+    let runs = ascii_alnum_runs(segment);
+    let mut candidates: Vec<String> = Vec::new();
+    candidates.push(segment.chars().take(16).collect());
+    if runs.len() >= 2 {
+        candidates.push(
+            runs.iter()
+                .take(4)
+                .filter_map(|run| run.chars().next())
+                .collect(),
+        );
+    }
+    if let Some(run) = runs.first() {
+        candidates.push(run.chars().take(8).collect());
+    }
+    candidates.push(segment.chars().next().map(String::from).unwrap_or_default());
+    let mut tag = String::from("?");
+    for candidate in candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        tag = candidate;
+        if estimate_tokens(&format!("[{tag}]\n")) <= COMPACT_HEADER_TOKEN_CAP {
+            break;
+        }
+    }
+    while estimate_tokens(&format!("[{tag}]\n")) > COMPACT_HEADER_TOKEN_CAP
+        && tag.chars().count() > 1
+    {
+        let keep = tag.chars().count() - 1;
+        tag = tag.chars().take(keep).collect();
+    }
+    tag
+}
+
+/// Candidate compact date spellings for a free-form `timestamp_label`, most
+/// informative first. Pure character-class extraction of the digits already in
+/// the label: no calendar table, no locale vocabulary.
+fn compact_date_candidates(label: &str) -> Vec<String> {
+    let runs = digit_runs(label);
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    if runs.len() >= 3 && runs[0].len() == 4 && runs[1].len() == 2 && runs[2].len() == 2 {
+        candidates.push(format!("{}{}", runs[1], runs[2]));
+    }
+    if let Some(last) = runs.last() {
+        candidates.push((*last).to_owned());
+    }
+    candidates
+}
+
+/// The exact header line rendered before a group's first span. `compose_rendered`
+/// and `render_header_overhead` both call this so packing cost and output stay
+/// in lockstep.
+pub fn render_group_header(
+    source: &str,
+    session_id: Option<&str>,
+    label: Option<&str>,
+    compact: bool,
+) -> String {
+    if !compact {
+        let mut header = String::from("[");
+        header.push_str(source);
+        if let Some(label) = label {
+            header.push_str(" | ");
+            header.push_str(label);
+        }
+        header.push_str("]\n");
+        return header;
+    }
+    let tag = compact_group_tag(source, session_id);
+    let date = label.and_then(|label| {
+        compact_date_candidates(label)
+            .into_iter()
+            .find(|date| estimate_tokens(&format!("[{tag} {date}]\n")) <= COMPACT_HEADER_TOKEN_CAP)
+    });
+    match date {
+        Some(date) => format!("[{tag} {date}]\n"),
+        None => format!("[{tag}]\n"),
+    }
+}
+
+fn render_header_overhead(
+    group_key: &RenderGroupKey,
+    label: Option<&str>,
+    budget_tokens: usize,
+) -> usize {
+    let header = render_group_header(
+        &group_key.0,
+        group_key.1.as_deref(),
+        label,
+        compact_header_enabled(budget_tokens),
+    );
+    estimate_tokens(&header).max(1)
 }
 
 fn render_item_overhead(budget_tokens: usize) -> usize {
@@ -382,9 +534,8 @@ fn render_item_overhead(budget_tokens: usize) -> usize {
 }
 
 fn fixed_render_overhead(
-    engine: &SpanEngine,
-    anchor: &SpanAnchor,
     group_key: &RenderGroupKey,
+    group_labels: &FastMap<RenderGroupKey, Option<String>>,
     group_tokens: &FastMap<RenderGroupKey, f64>,
     budget_tokens: usize,
 ) -> usize {
@@ -392,7 +543,13 @@ fn fixed_render_overhead(
         + if group_tokens.contains_key(group_key) {
             0
         } else {
-            render_header_overhead(engine, anchor.record_index)
+            render_header_overhead(
+                group_key,
+                group_labels
+                    .get(group_key)
+                    .and_then(|label| label.as_deref()),
+                budget_tokens,
+            )
         }
 }
 
@@ -409,19 +566,38 @@ pub fn extract_spans(
     // neighborhood anchors can point at the same turn/file; their evidence is
     // unioned here rather than spending budget on duplicate excerpts. Two foci
     // of one long record stay separate when their windows cannot overlap.
+    //
+    // Records whose normalized text is byte-identical are one piece of
+    // evidence, not several: pick the highest-scoring twin (earliest record on
+    // a tie) before focus merging so duplicated log lines cannot crowd out
+    // distinct evidence whatever order the anchors arrive in.
+    let mut representative: FastMap<&str, (f64, usize)> = FastMap::default();
+    for anchor in anchors {
+        if anchor.score <= 0.0 {
+            continue;
+        }
+        let Some(record) = engine.record(anchor.record_index) else {
+            continue;
+        };
+        let entry = representative
+            .entry(record.normalized.as_str())
+            .or_insert((anchor.score, anchor.record_index));
+        if anchor.score > entry.0 || (anchor.score == entry.0 && anchor.record_index < entry.1) {
+            *entry = (anchor.score, anchor.record_index);
+        }
+    }
     let mut unique: Vec<SpanAnchor> = Vec::new();
     for anchor in anchors {
         if anchor.score <= 0.0 {
             continue;
         }
-        if engine.record(anchor.record_index).is_some_and(|record| {
-            unique.iter().any(|old| {
-                old.record_index != anchor.record_index
-                    && engine
-                        .record(old.record_index)
-                        .is_some_and(|old_record| old_record.normalized == record.normalized)
-            })
-        }) {
+        let Some(record) = engine.record(anchor.record_index) else {
+            continue;
+        };
+        if representative
+            .get(record.normalized.as_str())
+            .is_some_and(|(_, representative_index)| *representative_index != anchor.record_index)
+        {
             continue;
         }
         let any_focus = anchor.normalized_start == 0 && anchor.normalized_end <= 1;
@@ -485,6 +661,25 @@ pub fn extract_spans(
         .iter()
         .map(|anchor| anchor_group_key(engine, anchor))
         .collect();
+    // A rendered header carries a timestamp only when every span of the group
+    // agrees on one; resolving that here keeps the packing cost of each group
+    // equal to the header `compose_rendered` will actually print.
+    let mut group_labels: FastMap<RenderGroupKey, Option<String>> = FastMap::default();
+    for (index, key) in group_keys.iter().enumerate() {
+        let label = engine
+            .record(unique[index].record_index)
+            .and_then(|record| record.timestamp_label.clone());
+        match group_labels.get_mut(key) {
+            Some(entry) => {
+                if entry.as_ref() != label.as_ref() {
+                    *entry = None;
+                }
+            }
+            None => {
+                group_labels.insert(key.clone(), label);
+            }
+        }
+    }
     let mut group_tokens: FastMap<RenderGroupKey, f64> = FastMap::default();
 
     loop {
@@ -494,9 +689,8 @@ pub fn extract_spans(
                 continue;
             }
             let cost = fixed_render_overhead(
-                engine,
-                anchor,
                 &group_keys[index],
+                &group_labels,
                 &group_tokens,
                 budget_tokens,
             ) + body_for_anchor(anchor);
@@ -520,9 +714,8 @@ pub fn extract_spans(
         used[index] = true;
         let anchor = unique[index];
         let fixed = fixed_render_overhead(
-            engine,
-            &anchor,
             &group_keys[index],
+            &group_labels,
             &group_tokens,
             budget_tokens,
         );

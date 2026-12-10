@@ -1,0 +1,504 @@
+use crate::cli::{collect_files, is_jsonl_path, records_from_bytes};
+use crate::model::{mix64, RecordInput, SpanEngine};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+/// On-disk index layout version. Loading any other version is an error rather
+/// than a guess: a stale file must be rebuilt, never silently reinterpreted.
+pub const INDEX_FORMAT_VERSION: u32 = 1;
+
+/// Deterministic 64-bit content digest (FNV-1a avalanche-mixed). No hashing
+/// crate, no randomized seed: the same bytes always produce the same digest on
+/// every platform and every run.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix64(hash)
+}
+
+/// What the manifest remembers about one indexed file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub size_bytes: u64,
+    pub mtime_secs: u64,
+    pub content_hash: u64,
+}
+
+/// Per-sync bookkeeping, printed by the CLI and returned by the MCP tool.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct SyncStats {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub total_records: usize,
+    pub elapsed_ms: f64,
+}
+
+/// A serializable disk index: the roots it tracks, the `(size, mtime, hash)`
+/// manifest used to skip unchanged files, and the flat record list the engine
+/// is rebuilt from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexStore {
+    pub format_version: u32,
+    pub roots: Vec<String>,
+    pub manifest: BTreeMap<String, FileEntry>,
+    pub records: Vec<RecordInput>,
+}
+
+impl Default for IndexStore {
+    fn default() -> Self {
+        Self {
+            format_version: INDEX_FORMAT_VERSION,
+            roots: Vec::new(),
+            manifest: BTreeMap::new(),
+            records: Vec::new(),
+        }
+    }
+}
+
+fn mtime_secs(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Sibling scratch path for the atomic rename. Kept next to the target so the
+/// rename stays inside one filesystem.
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+impl IndexStore {
+    pub fn load_or_new(path: &Path) -> Result<Self, String> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let store: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if store.format_version != INDEX_FORMAT_VERSION {
+            return Err(format!(
+                "{}: unsupported index format version {}",
+                path.display(),
+                store.format_version
+            ));
+        }
+        Ok(store)
+    }
+
+    /// Write through a temporary sibling and `rename` over the target, so an
+    /// interrupted save leaves the previous index intact.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let temporary = temporary_path(path);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("{}: {error}", temporary.display()));
+        }
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("{}: {error}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Walk `paths` and bring the manifest and record list up to date, touching
+    /// only files whose `(size_bytes, mtime_secs)` changed. Records belonging
+    /// to no tracked file (for example ones appended over MCP) survive.
+    pub fn sync_paths(&mut self, paths: &[PathBuf]) -> Result<SyncStats, String> {
+        let started = Instant::now();
+        if paths.is_empty() {
+            return Ok(SyncStats {
+                total_records: self.records.len(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..SyncStats::default()
+            });
+        }
+        for path in paths {
+            let display = path.display().to_string();
+            if !self.roots.contains(&display) {
+                self.roots.push(display);
+            }
+        }
+
+        // Records whose `source` is not a tracked file are not part of any
+        // walk and are carried over untouched.
+        let tracked: BTreeSet<&str> = self.manifest.keys().map(String::as_str).collect();
+        let untracked: Vec<RecordInput> = self
+            .records
+            .iter()
+            .filter(|record| !tracked.contains(record.source.as_str()))
+            .cloned()
+            .collect();
+        let mut existing: BTreeMap<String, Vec<RecordInput>> = BTreeMap::new();
+        for record in &self.records {
+            existing
+                .entry(record.source.clone())
+                .or_default()
+                .push(record.clone());
+        }
+
+        let mut stats = SyncStats::default();
+        let mut manifest: BTreeMap<String, FileEntry> = BTreeMap::new();
+        let mut records: Vec<RecordInput> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for path in paths {
+            let mut files = Vec::new();
+            collect_files(path, &[], &mut files)?;
+            files.sort();
+            for file in files {
+                let display = file.display().to_string();
+                if !seen.insert(display.clone()) {
+                    continue;
+                }
+                let metadata =
+                    fs::metadata(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+                let size_bytes = metadata.len();
+                let mtime_secs = mtime_secs(&metadata);
+                if let Some(previous) = self.manifest.get(&display) {
+                    if previous.size_bytes == size_bytes && previous.mtime_secs == mtime_secs {
+                        stats.unchanged += 1;
+                        manifest.insert(display.clone(), previous.clone());
+                        records.extend(existing.remove(display.as_str()).unwrap_or_default());
+                        continue;
+                    }
+                }
+                let bytes =
+                    fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+                let hash = content_hash(&bytes);
+                if let Some(previous) = self.manifest.get(&display) {
+                    if previous.content_hash == hash {
+                        // Rewritten with identical bytes (touch/replace): keep
+                        // the records, refresh the timestamps.
+                        stats.unchanged += 1;
+                        manifest.insert(
+                            display.clone(),
+                            FileEntry {
+                                size_bytes,
+                                mtime_secs,
+                                content_hash: hash,
+                            },
+                        );
+                        records.extend(existing.remove(display.as_str()).unwrap_or_default());
+                        continue;
+                    }
+                    stats.updated += 1;
+                } else {
+                    stats.added += 1;
+                }
+                let parsed = records_from_bytes(&display, is_jsonl_path(&file), &bytes);
+                records.extend(parsed.records);
+                manifest.insert(
+                    display,
+                    FileEntry {
+                        size_bytes,
+                        mtime_secs,
+                        content_hash: hash,
+                    },
+                );
+            }
+        }
+
+        // Prune entries deleted from the synced roots; entries tracked by roots
+        // outside this call stay indexed.
+        for (path, entry) in &self.manifest {
+            if manifest.contains_key(path) {
+                continue;
+            }
+            if paths.iter().any(|root| Path::new(path).starts_with(root)) {
+                stats.removed += 1;
+            } else {
+                manifest.insert(path.clone(), entry.clone());
+                records.extend(existing.remove(path.as_str()).unwrap_or_default());
+            }
+        }
+        records.extend(untracked);
+
+        self.manifest = manifest;
+        self.records = records;
+        stats.total_records = self.records.len();
+        stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(stats)
+    }
+
+    /// Rebuild the engine from the stored records in manifest order and finish
+    /// corpus preparation eagerly, so search output is bit-identical to a fresh
+    /// directory ingest.
+    pub fn build_engine(&self) -> SpanEngine {
+        let mut engine = SpanEngine::new();
+        engine.append_batch(self.records.iter().cloned());
+        engine.prepare();
+        engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::ingest_paths;
+    use crate::mdl::search;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("spanmdl-store-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).expect("create temp dir");
+            Self { path: base }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn write(&self, name: &str, contents: &str) -> PathBuf {
+            let path = self.path.join(name);
+            fs::write(&path, contents).expect("write fixture");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn span_signature(output: &crate::mdl::SearchOutput) -> Vec<(String, usize, usize, String)> {
+        output
+            .spans
+            .iter()
+            .map(|span| {
+                (
+                    span.record_id.clone(),
+                    span.byte_start,
+                    span.byte_end,
+                    span.text.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_load_round_trip_is_bit_identical_to_fresh_ingest() {
+        let dir = TempDir::new("roundtrip");
+        dir.write(
+            "alpha.txt",
+            "Alice keeps her Zebraxylophone serial QX-9317 in the blue box.\n",
+        );
+        dir.write(
+            "beta.jsonl",
+            "{\"text\":\"The bronze ledger mentions NX-4411 twice.\"}\n\
+             {\"content\":\"A second line without that token.\"}\n",
+        );
+        // The index lives outside the tracked root so it never indexes itself.
+        let index_dir = TempDir::new("roundtrip-index");
+        let index_path = index_dir.path().join("index.spanmdl");
+
+        let mut store = IndexStore::default();
+        let stats = store
+            .sync_paths(&[dir.path().to_path_buf()])
+            .expect("initial sync");
+        assert_eq!(stats.added, 2);
+        assert_eq!(stats.unchanged, 0);
+        assert_eq!(stats.updated, 0);
+        assert_eq!(stats.total_records, 3);
+        store.save(&index_path).expect("save");
+        assert!(
+            !temporary_path(&index_path).exists(),
+            "temporary save file leaked"
+        );
+
+        let loaded = IndexStore::load(&index_path).expect("load");
+        assert_eq!(loaded.format_version, INDEX_FORMAT_VERSION);
+        assert_eq!(
+            serde_json::to_string(&loaded.records).expect("records json"),
+            serde_json::to_string(&store.records).expect("records json")
+        );
+
+        let mut fresh = SpanEngine::new();
+        ingest_paths(&mut fresh, &[dir.path().to_path_buf()]).expect("fresh ingest");
+
+        for (query, budget) in [
+            ("Where is the Zebraxylophone serial QX-9317?", 500usize),
+            ("Where is the Zebraxylophone serial QX-9317?", 4500usize),
+            ("Which record mentions the bronze ledger NX-4411?", 500),
+        ] {
+            let stored_output = search(&loaded.build_engine(), query, budget);
+            let fresh_output = search(&fresh, query, budget);
+            assert_eq!(stored_output.rendered, fresh_output.rendered);
+            assert_eq!(stored_output.verdict, fresh_output.verdict);
+            assert_eq!(
+                stored_output.confidence.to_bits(),
+                fresh_output.confidence.to_bits()
+            );
+            assert_eq!(
+                span_signature(&stored_output),
+                span_signature(&fresh_output)
+            );
+            assert_eq!(
+                stored_output.estimated_tokens,
+                fresh_output.estimated_tokens
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_sync_skips_untouched_files_and_tracks_edits() {
+        let dir = TempDir::new("incremental");
+        let root = dir.path().to_path_buf();
+        let alpha = dir.write("alpha.txt", "phase one ordinary ledger entry");
+        dir.write("beta.txt", "second file without the rare token");
+
+        let mut store = IndexStore::default();
+        let first = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("first sync");
+        assert_eq!(
+            (first.added, first.updated, first.removed, first.unchanged),
+            (2, 0, 0, 0)
+        );
+
+        let second = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("second sync");
+        assert_eq!(
+            (
+                second.added,
+                second.updated,
+                second.removed,
+                second.unchanged
+            ),
+            (0, 0, 0, 2),
+            "unchanged files were not skipped"
+        );
+
+        let before = search(&store.build_engine(), "zebraxylophone", 500);
+        assert!(
+            before.spans.is_empty(),
+            "stale edit was already searchable: {:?}",
+            before.spans
+        );
+
+        fs::write(&alpha, "phase two expanded zebraxylophone ledger entry").expect("edit file");
+        let third = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("third sync");
+        assert_eq!(
+            (third.added, third.updated, third.removed, third.unchanged),
+            (0, 1, 0, 1)
+        );
+        let after = search(&store.build_engine(), "zebraxylophone", 500);
+        assert!(
+            after.rendered.contains("zebraxylophone"),
+            "edited content was not searchable: {}",
+            after.rendered
+        );
+
+        fs::remove_file(root.join("beta.txt")).expect("delete file");
+        let fourth = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("fourth sync");
+        assert_eq!(
+            (
+                fourth.added,
+                fourth.updated,
+                fourth.removed,
+                fourth.unchanged
+            ),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(fourth.total_records, 1);
+        assert!(
+            !store
+                .records
+                .iter()
+                .any(|record| record.source.ends_with("beta.txt")),
+            "deleted file kept its records: {:?}",
+            store.records
+        );
+    }
+
+    #[test]
+    fn binary_and_non_utf8_files_are_tracked_without_records() {
+        let dir = TempDir::new("skips");
+        let root = dir.path().to_path_buf();
+        dir.write("plain.txt", "readable ledger text");
+        fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3, 4]).expect("binary fixture");
+        fs::write(dir.path().join("broken.txt"), [0xffu8, 0xfe, 0xfd]).expect("utf8 fixture");
+
+        let mut store = IndexStore::default();
+        let first = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("first sync");
+        assert_eq!(first.added, 3);
+        assert_eq!(first.total_records, 1);
+
+        let second = store
+            .sync_paths(std::slice::from_ref(&root))
+            .expect("second sync");
+        assert_eq!(
+            (
+                second.added,
+                second.updated,
+                second.removed,
+                second.unchanged
+            ),
+            (0, 0, 0, 3)
+        );
+        assert_eq!(store.manifest.len(), 3);
+        assert_eq!(store.records.len(), 1);
+    }
+
+    #[test]
+    fn load_rejects_a_foreign_format_version() {
+        let dir = TempDir::new("version");
+        let index_path = dir.path().join("index.spanmdl");
+        fs::write(
+            &index_path,
+            "{\"format_version\":99,\"roots\":[],\"manifest\":{},\"records\":[]}",
+        )
+        .expect("write index");
+        let error = IndexStore::load(&index_path).expect_err("version mismatch must fail");
+        assert!(error.contains("unsupported index format version"));
+    }
+
+    #[test]
+    fn content_hash_is_stable_and_content_sensitive() {
+        assert_eq!(content_hash(b"ledger"), content_hash(b"ledger"));
+        assert_ne!(content_hash(b"ledger"), content_hash(b"ledger "));
+        assert_eq!(content_hash(b""), content_hash(b""));
+    }
+}

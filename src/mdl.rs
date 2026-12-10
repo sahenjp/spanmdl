@@ -4,7 +4,10 @@ use crate::model::{
     estimate_tokens, high_surprisal_motifs, normalize_text, seed_key, FastMap, SpanEngine,
     TIMESTAMP_POSITION_FLAG,
 };
-use crate::span::{extract_spans, sort_spans_for_render, ExtractedSpan, SpanAnchor};
+use crate::span::{
+    compact_header_enabled, extract_spans, render_group_header, sort_spans_for_render,
+    ExtractedSpan, SpanAnchor,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -1347,7 +1350,7 @@ fn compose_rendered(
     report: &AbstentionReport,
     budget_tokens: usize,
 ) -> String {
-    let compact = budget_tokens <= 800;
+    let compact = compact_header_enabled(budget_tokens);
     let mut out = String::new();
     let mut group_labels: std::collections::BTreeMap<(String, Option<String>), Option<String>> =
         std::collections::BTreeMap::new();
@@ -1366,13 +1369,12 @@ fn compose_rendered(
     for span in spans {
         let group = (span.source.clone(), span.session_id.clone());
         if current_group.as_ref() != Some(&group) {
-            out.push('[');
-            out.push_str(&span.source);
-            if let Some(Some(label)) = group_labels.get(&group) {
-                out.push_str(" | ");
-                out.push_str(label);
-            }
-            out.push_str("]\n");
+            out.push_str(&render_group_header(
+                &span.source,
+                span.session_id.as_deref(),
+                group_labels.get(&group).and_then(|label| label.as_deref()),
+                compact,
+            ));
             current_group = Some(group);
         }
         if compact {
@@ -1410,6 +1412,11 @@ fn fragmented_ascii_tokens(
     analysis: &QueryAnalysis,
     candidates: &[Candidate],
 ) -> Vec<String> {
+    // Below this many modelled characters the per-byte surprisal estimate is
+    // dominated by estimator variance: every unseen word looks novel, so the
+    // lowercase rule would abstain on ordinary vocabulary.
+    const MIN_MODELED_CHARS: u64 = 512;
+    let trust_lowercase_surprisal = engine.model.total_chars() >= MIN_MODELED_CHARS;
     let chars: Vec<(usize, usize, char)> = analysis
         .normalized
         .char_indices()
@@ -1505,7 +1512,19 @@ fn fragmented_ascii_tokens(
                         let identifier_like = piece.chars().any(|c| {
                             c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '-')
                         });
-                        if identifier_like && !out.iter().any(|old| old == piece) {
+                        // Novel technical vocabulary is often entirely lowercase
+                        // (`hypervisor`, `ontology`). A long token the corpus never
+                        // spells out costs far more bits per byte than a recorded
+                        // one, so an unexplained lowercase token is unrecorded
+                        // evidence too. Pure surprisal: no word list involved.
+                        let novel_lowercase = trust_lowercase_surprisal
+                            && !identifier_like
+                            && length >= 8
+                            && bits_per_byte >= 3.2
+                            && piece.chars().all(|c| c.is_ascii_lowercase());
+                        if (identifier_like || novel_lowercase)
+                            && !out.iter().any(|old| old == piece)
+                        {
                             out.push(piece.to_owned());
                         }
                     }
@@ -1843,11 +1862,18 @@ mod tests {
             output.spans
         );
         assert_eq!(output.verdict, crate::abstain::Verdict::Grounded);
+        let compact_header =
+            render_group_header("memory/en", Some("en-session"), Some("8 May 2023"), true);
         assert!(
-            output.rendered.contains("[memory/en | 8 May 2023]"),
-            "timestamp label missing from grouped header:
-{}",
+            output.rendered.contains(&compact_header),
+            "compact group header missing for a timestamp-only hit:\n{}",
             output.rendered
+        );
+        let roomy = search(&english, "8 May 2023", 2000);
+        assert!(
+            roomy.rendered.contains("[memory/en | 8 May 2023]"),
+            "timestamp label missing from grouped header:\n{}",
+            roomy.rendered
         );
 
         let mut japanese = SpanEngine::new();
@@ -2023,6 +2049,69 @@ mod tests {
             "invented compound was over-grounded: {:?} confidence={} missing={:?}",
             invented.verdict,
             invented.confidence,
+            invented.missing_spans
+        );
+    }
+
+    #[test]
+    fn unrecorded_lowercase_technical_terms_are_surfaced_as_missing() {
+        let mut engine = SpanEngine::new();
+        for (id, text) in [
+            (
+                "ledger",
+                "The bronze ledger records serial NX-4411 beside the blue box.",
+            ),
+            (
+                "workshop",
+                "Pinecone workshop notes mention lattice harmonics quietly humming near the shelves.",
+            ),
+            (
+                "orchard",
+                "Orchard notes describe ordinary compiler passes and measurement labels over time.",
+            ),
+            (
+                "filler",
+                "Ordinary dialogue fills the remaining space with unremarkable observations about \
+                 weather, travel plans, grocery lists, weekend routines, and the small details of \
+                 everyday conversation that a person would write down without any particular \
+                 purpose in mind at all.",
+            ),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: format!("memory/{id}"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some(id.into()),
+                text: text.into(),
+            });
+        }
+        let query = "Where does the bronze ledger record serial NX-4411?";
+        let answerable = search(&engine, query, 500);
+        assert_eq!(
+            answerable.verdict,
+            crate::abstain::Verdict::Grounded,
+            "recorded evidence lost grounding: {:?}",
+            answerable.missing_spans
+        );
+
+        let invented = search(
+            &engine,
+            "Explain the quantum hypervisor ontology compiler",
+            500,
+        );
+        assert_ne!(
+            invented.verdict,
+            crate::abstain::Verdict::Grounded,
+            "unrecorded lowercase terms were over-grounded: {:?}",
+            invented.missing_spans
+        );
+        assert!(
+            invented
+                .missing_spans
+                .iter()
+                .any(|span| span == "hypervisor" || span == "ontology"),
+            "novel lowercase terms missing from the abstention report: {:?}",
             invented.missing_spans
         );
     }
@@ -2227,10 +2316,16 @@ mod tests {
             "verbose span headers remain:\n{}",
             output.rendered
         );
+        let compact_header = render_group_header("memory/S1", Some("S1"), None, true);
         assert_eq!(
-            output.rendered.matches("[memory/S1").count(),
+            output.rendered.matches(&compact_header).count(),
             1,
             "same-source spans were not grouped under one header:\n{}",
+            output.rendered
+        );
+        assert!(
+            !output.rendered.contains("[memory/S1"),
+            "tight-budget output kept the expensive full header:\n{}",
             output.rendered
         );
         assert!(output.estimated_tokens <= 500);
