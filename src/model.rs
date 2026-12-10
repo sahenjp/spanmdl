@@ -55,6 +55,151 @@ pub struct RecordInput {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TokenRunKind {
+    LowerAscii,
+    UpperAscii,
+    Digit,
+    FixedOne,
+    FixedTwo,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TokenRun {
+    start: u32,
+    end: u32,
+    kind: TokenRunKind,
+}
+
+/// Exact indexed form of `estimate_tokens` for one immutable record. Token
+/// boundaries are precomputed once at ingest; range queries then touch only
+/// the two boundary runs plus O(1) prefix sums for the interior.
+#[derive(Debug, Default)]
+pub(crate) struct TokenIndex {
+    runs: Vec<TokenRun>,
+    prefix_costs: Vec<u32>,
+    enabled: bool,
+}
+
+impl TokenIndex {
+    fn new(text: &str) -> Self {
+        let mut index = Self {
+            enabled: text.len() <= u32::MAX as usize,
+            ..Default::default()
+        };
+        index.prefix_costs.push(0);
+        if !index.enabled {
+            return index;
+        }
+        let bytes = text.as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if !index.enabled {
+                break;
+            }
+            let byte = bytes[offset];
+            if byte.is_ascii_alphabetic() || byte.is_ascii_digit() {
+                let start = offset;
+                let digit = byte.is_ascii_digit();
+                let uppercase = byte.is_ascii_uppercase();
+                offset += 1;
+                while offset < bytes.len()
+                    && if digit {
+                        bytes[offset].is_ascii_digit()
+                    } else if uppercase {
+                        bytes[offset].is_ascii_uppercase()
+                    } else {
+                        bytes[offset].is_ascii_lowercase()
+                    }
+                {
+                    offset += 1;
+                }
+                let kind = if digit {
+                    TokenRunKind::Digit
+                } else if uppercase {
+                    TokenRunKind::UpperAscii
+                } else {
+                    TokenRunKind::LowerAscii
+                };
+                let length = offset - start;
+                let cost = match kind {
+                    TokenRunKind::Digit => length,
+                    TokenRunKind::UpperAscii => (2 * length).div_ceil(3),
+                    TokenRunKind::LowerAscii => length.div_ceil(4),
+                    TokenRunKind::FixedOne | TokenRunKind::FixedTwo => unreachable!(),
+                };
+                index.push_run(start, offset, kind, cost);
+                continue;
+            }
+            if byte >= 0xe0 {
+                index.push_run(offset, offset + 1, TokenRunKind::FixedTwo, 2);
+            } else if byte == b'\n' || (!byte.is_ascii_whitespace() && byte & 0xc0 != 0x80) {
+                index.push_run(offset, offset + 1, TokenRunKind::FixedOne, 1);
+            }
+            offset += 1;
+        }
+        index
+    }
+
+    fn push_run(&mut self, start: usize, end: usize, kind: TokenRunKind, cost: usize) {
+        self.runs.push(TokenRun {
+            start: start as u32,
+            end: end as u32,
+            kind,
+        });
+        let previous = self.prefix_costs.last().copied().unwrap_or(0);
+        let Some(next) = previous.checked_add(cost as u32) else {
+            self.enabled = false;
+            self.runs.clear();
+            self.prefix_costs.truncate(1);
+            return;
+        };
+        self.prefix_costs.push(next);
+    }
+
+    fn partial_cost(run: &TokenRun, start: usize, end: usize) -> usize {
+        let run_start = run.start as usize;
+        let run_end = run.end as usize;
+        let overlap_start = run_start.max(start);
+        let overlap_end = run_end.min(end);
+        if overlap_start >= overlap_end {
+            return 0;
+        }
+        let length = overlap_end - overlap_start;
+        match run.kind {
+            TokenRunKind::Digit => length,
+            TokenRunKind::UpperAscii => (2 * length).div_ceil(3),
+            TokenRunKind::LowerAscii => length.div_ceil(4),
+            TokenRunKind::FixedOne => usize::from(overlap_start == run_start),
+            TokenRunKind::FixedTwo => 2 * usize::from(overlap_start == run_start),
+        }
+    }
+
+    fn estimate(&self, start: usize, end: usize) -> usize {
+        if start >= end || !self.enabled {
+            return 0;
+        }
+        let start32 = start as u32;
+        let end32 = end as u32;
+        let left = self.runs.partition_point(|run| run.end <= start32);
+        let right = self.runs.partition_point(|run| run.start < end32);
+        if left >= right {
+            return 0;
+        }
+        if left + 1 == right {
+            return Self::partial_cost(&self.runs[left], start, end);
+        }
+        let interior = (self.prefix_costs[right - 1] - self.prefix_costs[left + 1]) as usize;
+        interior
+            + Self::partial_cost(&self.runs[left], start, end)
+            + Self::partial_cost(&self.runs[right - 1], start, end)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.runs.len() * 12 + self.prefix_costs.len() * 4
+    }
+}
+
 #[derive(Debug)]
 pub struct Record {
     pub id: String,
@@ -71,6 +216,7 @@ pub struct Record {
     /// Original-byte offsets of line starts.
     pub line_starts: Vec<usize>,
     pub(crate) line_density_cache: Mutex<Option<(u64, Arc<Vec<f64>>)>>,
+    pub(crate) token_index: TokenIndex,
     /// Bounded high-surprisal motif byte ranges captured while the record was
     /// already being scanned for seed indexing.
     pub(crate) pmi_motifs: Vec<(u32, u32)>,
@@ -112,6 +258,18 @@ impl Record {
         match self.line_starts.binary_search(&byte) {
             Ok(index) => index + 1,
             Err(index) => index,
+        }
+    }
+
+    pub(crate) fn estimate_text_tokens(&self, start: usize, end: usize) -> usize {
+        let start = start.min(self.text.len());
+        let end = end.min(self.text.len());
+        if self.token_index.enabled {
+            self.token_index.estimate(start, end)
+        } else if start < end {
+            estimate_tokens(&self.text[start..end])
+        } else {
+            0
         }
     }
 }
@@ -284,6 +442,39 @@ pub struct SeedIndex {
     records: Vec<u32>,
     positions: Vec<u32>,
     next: Vec<u32>,
+    record_count: usize,
+}
+
+/// Reusable per-call scratch for seed posting expansion. The generation stamp
+/// lets every per-record position vector keep its allocation across query seeds
+/// without exposing stale postings or clearing the whole corpus-sized table.
+#[derive(Debug, Default)]
+pub(crate) struct SeedLookupScratch {
+    generation: u32,
+    generations: Vec<u32>,
+    positions: Vec<Vec<u32>>,
+    record_order: Vec<u32>,
+    hits: Vec<(usize, usize)>,
+}
+
+impl SeedLookupScratch {
+    fn begin(&mut self, record_count: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generations.fill(0);
+            self.generation = 1;
+        }
+        if self.generations.len() < record_count {
+            self.generations.resize(record_count, 0);
+            self.positions.resize_with(record_count, Vec::new);
+        }
+        self.record_order.clear();
+        self.hits.clear();
+    }
+
+    pub(crate) fn hits(&self) -> &[(usize, usize)] {
+        &self.hits
+    }
 }
 
 impl SeedIndex {
@@ -311,6 +502,7 @@ impl SeedIndex {
     }
 
     fn insert(&mut self, key: u64, record: u32, position: u32) {
+        self.record_count = self.record_count.max(record as usize + 1);
         let old = self.heads.get(&key).copied().unwrap_or_default();
         let index = self.keys.len() as u32;
         self.keys.push(key);
@@ -330,64 +522,74 @@ impl SeedIndex {
         );
     }
 
-    pub fn lookup(&self, key: u64, limit: usize) -> (Vec<(usize, usize)>, usize) {
+    pub(crate) fn lookup_into(
+        &self,
+        key: u64,
+        limit: usize,
+        scratch: &mut SeedLookupScratch,
+    ) -> usize {
+        scratch.begin(self.record_count);
         let Some(head) = self.heads.get(&key).copied() else {
-            return (Vec::new(), 0);
+            return 0;
         };
         let per_record_limit = (limit / 32).clamp(4, 16);
         let scan_limit = limit.saturating_mul(2).min(2048);
-        let mut grouped: FastMap<u32, Vec<u32>> = FastMap::default();
-        let mut record_order = Vec::new();
         let mut scanned = 0usize;
         let mut cursor = head.head;
         while cursor != u32::MAX && scanned < scan_limit {
             let index = cursor as usize;
             scanned += 1;
             let record = self.records[index];
-            let positions = grouped.entry(record).or_insert_with(|| {
-                record_order.push(record);
-                Vec::new()
-            });
-            positions.push(self.positions[index]);
+            let record_index = record as usize;
+            if scratch.generations[record_index] != scratch.generation {
+                scratch.generations[record_index] = scratch.generation;
+                scratch.positions[record_index].clear();
+                scratch.record_order.push(record);
+            }
+            scratch.positions[record_index].push(self.positions[index]);
             cursor = self.next[index];
         }
-        for positions in grouped.values_mut() {
+        for &record in &scratch.record_order {
+            let positions = &mut scratch.positions[record as usize];
             positions.sort_unstable();
             positions.dedup();
             if positions.len() > per_record_limit {
                 let last = positions.len() - 1;
                 let stride_last = per_record_limit - 1;
-                *positions = (0..per_record_limit)
-                    .map(|slot| positions[slot * last / stride_last])
-                    .collect();
+                for slot in 0..per_record_limit {
+                    positions[slot] = positions[slot * last / stride_last];
+                }
+                positions.truncate(per_record_limit);
             }
         }
-        if record_order.len() > limit && limit > 1 {
-            let last = record_order.len() - 1;
+        if scratch.record_order.len() > limit && limit > 1 {
+            let last = scratch.record_order.len() - 1;
             let stride_last = limit - 1;
-            record_order = (0..limit)
-                .map(|slot| record_order[slot * last / stride_last])
-                .collect();
+            for slot in 0..limit {
+                scratch.record_order[slot] = scratch.record_order[slot * last / stride_last];
+            }
+            scratch.record_order.truncate(limit);
         }
-        let mut hits = Vec::new();
         'slots: for slot in 0..per_record_limit {
-            for record in &record_order {
-                if let Some(&position) = grouped
-                    .get(record)
-                    .and_then(|positions| positions.get(slot))
-                {
-                    hits.push((*record as usize, position as usize));
-                    if hits.len() >= limit {
+            for record in &scratch.record_order {
+                if let Some(&position) = scratch.positions[*record as usize].get(slot) {
+                    scratch.hits.push((*record as usize, position as usize));
+                    if scratch.hits.len() >= limit {
                         break 'slots;
                     }
                 }
             }
         }
-        hits.sort_unstable();
-        (hits, head.document_count as usize)
+        scratch.hits.sort_unstable();
+        head.document_count as usize
+    }
+
+    pub fn lookup(&self, key: u64, limit: usize) -> (Vec<(usize, usize)>, usize) {
+        let mut scratch = SeedLookupScratch::default();
+        let df = self.lookup_into(key, limit, &mut scratch);
+        (scratch.hits.clone(), df)
     }
 }
-
 pub(crate) fn seed_key(scale: u8, chars: &[char]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(scale);
     for &c in chars {
@@ -839,6 +1041,7 @@ impl SpanEngine {
                 line_starts.push(index + 1);
             }
         }
+        let token_index = TokenIndex::new(&input.text);
         self.records.push(Record {
             id: input.id,
             source: input.source,
@@ -851,6 +1054,7 @@ impl SpanEngine {
             offset_map: normalized.offset_map,
             line_starts,
             line_density_cache: Mutex::new(None),
+            token_index,
             pmi_motifs,
         });
         record_id
@@ -1101,6 +1305,7 @@ impl SpanEngine {
                     + record.id.len()
                     + record.source.len()
                     + record.pmi_motifs.len() * 8
+                    + record.token_index.estimated_bytes()
             })
             .sum();
         let pmi_bytes = self
@@ -1205,6 +1410,23 @@ mod tests {
     fn token_estimator_is_conservative_on_cjk() {
         assert!(estimate_tokens("東京") >= 4);
         assert!(estimate_tokens("1234567890") >= 10);
+    }
+
+    #[test]
+    fn token_index_matches_scanner_on_every_char_boundary_range() {
+        let text = "packer alphaBeta GAMMA 12345 ._- 東京 éclair\nnext line";
+        let index = TokenIndex::new(text);
+        let mut boundaries: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+        boundaries.push(text.len());
+        for &start in &boundaries {
+            for &end in boundaries.iter().filter(|&&end| end >= start) {
+                assert_eq!(
+                    index.estimate(start, end),
+                    estimate_tokens(&text[start..end]),
+                    "token mismatch for {start}..{end} in {text:?}"
+                );
+            }
+        }
     }
 
     #[test]

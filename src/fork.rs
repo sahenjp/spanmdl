@@ -123,6 +123,23 @@ fn distinct_state(row_a: &LineRow, row_b: &LineRow, engine: &SpanEngine) -> bool
     a.source != b.source || row_a.record_index != row_b.record_index
 }
 
+fn ordered_state_evidence(row_a: &LineRow, row_b: &LineRow, engine: &SpanEngine) -> bool {
+    let a = &engine.records[row_a.record_index];
+    let b = &engine.records[row_b.record_index];
+    if a.timestamp_epoch.is_some() || b.timestamp_epoch.is_some() {
+        return match (a.timestamp_epoch, b.timestamp_epoch) {
+            (Some(left), Some(right)) => left != right,
+            _ => true,
+        };
+    }
+    let same_stream = a.source == b.source
+        || matches!(
+            (&a.session_id, &b.session_id),
+            (Some(left), Some(right)) if left == right
+        );
+    same_stream && row_a.record_index < row_b.record_index
+}
+
 pub fn detect_state_diffs(
     engine: &SpanEngine,
     query: &str,
@@ -165,7 +182,10 @@ pub fn detect_state_diffs(
         for right in left + 1..rows.len() {
             let a = &rows[left];
             let b = &rows[right];
-            if a.record_index == b.record_index || !distinct_state(a, b, engine) {
+            if a.record_index == b.record_index
+                || !distinct_state(a, b, engine)
+                || !ordered_state_evidence(a, b, engine)
+            {
                 continue;
             }
             let prefix_chars = common_prefix_chars(&a.line, &b.line);
@@ -361,6 +381,58 @@ mod tests {
         }
         let active = HashSet::from([0, 1]);
         let diffs = detect_state_diffs(&engine, "What is replicas now?", &active);
+        assert!(!diffs.is_empty());
+        assert_eq!(diffs[0].earlier_record_id, "first");
+        assert_eq!(diffs[0].later_record_id, "second");
+    }
+
+    #[test]
+    fn untimestamped_cross_file_static_code_emits_no_state_diff() {
+        let mut engine = SpanEngine::new();
+        for (id, source, text) in [
+            (
+                "scanner",
+                "src/scanner.py",
+                "from retrieval.engine.wavefront import alpha_scanner",
+            ),
+            (
+                "planner",
+                "src/planner.py",
+                "from retrieval.engine.wavefront import beta_planner",
+            ),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: source.into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: text.into(),
+            });
+        }
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "retrieval wavefront import", &active);
+        assert!(diffs.is_empty(), "unexpected static-code diff: {diffs:?}");
+    }
+
+    #[test]
+    fn untimestamped_same_session_stream_preserves_record_order_diffs() {
+        let mut engine = SpanEngine::new();
+        for (id, source, text) in [
+            ("first", "notes/a.md", "deployment status = alpha"),
+            ("second", "notes/b.md", "deployment status = beta"),
+        ] {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: source.into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("ordered-stream".into()),
+                text: text.into(),
+            });
+        }
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "deployment status", &active);
         assert!(!diffs.is_empty());
         assert_eq!(diffs[0].earlier_record_id, "first");
         assert_eq!(diffs[0].later_record_id, "second");

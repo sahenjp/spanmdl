@@ -77,13 +77,6 @@ fn line_densities(engine: &SpanEngine, record: &Record) -> std::sync::Arc<Vec<f6
     std::sync::Arc::clone(&cache.as_ref().expect("line density cache initialized").1)
 }
 
-fn line_density(engine: &SpanEngine, record: &Record, line: usize) -> f64 {
-    line_densities(engine, record)
-        .get(line)
-        .copied()
-        .unwrap_or(0.0)
-}
-
 fn char_floor(text: &str, mut byte: usize) -> usize {
     byte = byte.min(text.len());
     while byte > 0 && !text.is_char_boundary(byte) {
@@ -100,32 +93,56 @@ fn char_ceil(text: &str, mut byte: usize) -> usize {
     byte
 }
 
-pub(crate) fn matched_local_window_text(
+fn trim_range(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end {
+        let Some(c) = text[start..end].chars().next() else {
+            break;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        start += c.len_utf8();
+    }
+    while end > start {
+        let Some(c) = text[start..end].chars().next_back() else {
+            break;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    (start, end)
+}
+
+pub(crate) fn matched_local_window_range(
     record: &Record,
     focus_start: usize,
     focus_end: usize,
-) -> String {
+) -> (usize, usize) {
     let text = record.normalized.as_str();
     if text.is_empty() {
-        return String::new();
+        return (0, 0);
     }
     const WINDOW_CONTEXT_BYTES: usize = 96;
-    if text.len() <= 2 * WINDOW_CONTEXT_BYTES {
-        return text.trim().to_owned();
-    }
-    let focus_start = focus_start.min(text.len());
-    let focus_end = focus_end.min(text.len()).max(focus_start);
-    let center = (focus_start + focus_end) / 2;
-    let mut start = center.saturating_sub(WINDOW_CONTEXT_BYTES);
-    let mut end = (center + WINDOW_CONTEXT_BYTES).min(text.len());
-    if end == text.len() {
-        start = end.saturating_sub(2 * WINDOW_CONTEXT_BYTES);
-    } else if start == 0 {
-        end = (2 * WINDOW_CONTEXT_BYTES).min(text.len());
-    }
+    let (mut start, mut end) = if text.len() <= 2 * WINDOW_CONTEXT_BYTES {
+        (0, text.len())
+    } else {
+        let focus_start = focus_start.min(text.len());
+        let focus_end = focus_end.min(text.len()).max(focus_start);
+        let center = (focus_start + focus_end) / 2;
+        let mut start = center.saturating_sub(WINDOW_CONTEXT_BYTES);
+        let mut end = (center + WINDOW_CONTEXT_BYTES).min(text.len());
+        if end == text.len() {
+            start = end.saturating_sub(2 * WINDOW_CONTEXT_BYTES);
+        } else if start == 0 {
+            end = (2 * WINDOW_CONTEXT_BYTES).min(text.len());
+        }
+        (start, end)
+    };
     start = char_floor(text, start);
     end = char_ceil(text, end);
-    text[start..end].trim().to_owned()
+    trim_range(text, start, end)
 }
 
 fn character_bigrams(text: &str) -> FastMap<(char, char), usize> {
@@ -198,15 +215,15 @@ pub(crate) fn near_duplicate_focus_windows(
     right_record: &Record,
     right_focus: (usize, usize),
 ) -> bool {
-    let left = matched_local_window_text(left_record, left_focus.0, left_focus.1);
-    let right = matched_local_window_text(right_record, right_focus.0, right_focus.1);
+    let left_range = matched_local_window_range(left_record, left_focus.0, left_focus.1);
+    let right_range = matched_local_window_range(right_record, right_focus.0, right_focus.1);
     near_duplicate_window_texts(
         left_record,
         left_focus,
-        &left,
+        &left_record.normalized[left_range.0..left_range.1],
         right_record,
         right_focus,
-        &right,
+        &right_record.normalized[right_range.0..right_range.1],
     )
 }
 
@@ -240,13 +257,14 @@ fn atom_range_containing_cut(text: &str, position: usize) -> Option<(usize, usiz
 }
 
 fn snap_window_boundaries(
-    text: &str,
+    record: &Record,
     mut start: usize,
     mut end: usize,
     focus_start: usize,
     focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
+    let text = record.text.as_str();
     start = char_floor(text, start);
     end = char_ceil(text, end).min(text.len());
     if start >= end {
@@ -257,14 +275,14 @@ fn snap_window_boundaries(
     if let Some((run_start, run_end)) = atom_range_containing_cut(text, start) {
         if run_end <= focus_start && run_end < end {
             start = run_end;
-        } else if estimate_tokens(&text[run_start..end]) <= token_budget {
+        } else if record.estimate_text_tokens(run_start, end) <= token_budget {
             start = run_start;
         } else if start < focus_start {
             start = focus_start;
         }
     }
     if let Some((run_start, run_end)) = atom_range_containing_cut(text, end) {
-        if estimate_tokens(&text[start..run_end]) <= token_budget {
+        if record.estimate_text_tokens(start, run_end) <= token_budget {
             end = run_end;
         } else if run_start >= focus_end && run_start > start {
             end = run_start;
@@ -276,13 +294,14 @@ fn snap_window_boundaries(
 }
 
 fn trim_centered_window_to_budget(
-    text: &str,
+    record: &Record,
     mut best_start: usize,
     mut best_end: usize,
     focus_start: usize,
     focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
+    let text = record.text.as_str();
     best_start = char_floor(text, best_start);
     best_end = char_ceil(text, best_end);
     if best_start >= best_end {
@@ -290,11 +309,12 @@ fn trim_centered_window_to_budget(
     }
     let focus_start = char_floor(text, focus_start).clamp(best_start, best_end);
     let focus_end = char_ceil(text, focus_end).clamp(focus_start, best_end);
-    while best_end > best_start && estimate_tokens(&text[best_start..best_end]) > token_budget {
+    while best_end > best_start && record.estimate_text_tokens(best_start, best_end) > token_budget
+    {
         if best_end <= best_start + 1 {
             return (best_start, best_start);
         }
-        let excess = estimate_tokens(&text[best_start..best_end]) - token_budget;
+        let excess = record.estimate_text_tokens(best_start, best_end) - token_budget;
         let trim = (excess * 2).max(1);
         let left_slack = focus_start.saturating_sub(best_start);
         let right_slack = best_end.saturating_sub(focus_end);
@@ -318,7 +338,7 @@ fn trim_centered_window_to_budget(
             return (best_start, best_start);
         }
     }
-    if estimate_tokens(&text[best_start..best_end]) > token_budget {
+    if record.estimate_text_tokens(best_start, best_end) > token_budget {
         (best_start, best_start)
     } else {
         (best_start, best_end)
@@ -326,13 +346,14 @@ fn trim_centered_window_to_budget(
 }
 
 fn bounded_sentence_window(
-    text: &str,
+    record: &Record,
     start: usize,
     end: usize,
     focus_start: usize,
     focus_end: usize,
     token_budget: usize,
 ) -> (usize, usize) {
+    let text = record.text.as_str();
     let start = char_floor(text, start);
     let end = char_ceil(text, end).min(text.len());
     if start >= end {
@@ -340,7 +361,7 @@ fn bounded_sentence_window(
     }
     let focus_start = char_floor(text, focus_start).clamp(start, end);
     let focus_end = char_ceil(text, focus_end).clamp(focus_start, end);
-    if estimate_tokens(&text[start..end]) <= token_budget {
+    if record.estimate_text_tokens(start, end) <= token_budget {
         return (start, end);
     }
     let mut edges = vec![start];
@@ -370,14 +391,14 @@ fn bounded_sentence_window(
         let mut grew = false;
         if right + 1 < edges.len() {
             let candidate = edges[right + 1];
-            if estimate_tokens(&text[current_start..candidate]) <= token_budget {
+            if record.estimate_text_tokens(current_start, candidate) <= token_budget {
                 right += 1;
                 grew = true;
             }
         }
         if !grew && left > 0 {
             let candidate = edges[left - 1];
-            if estimate_tokens(&text[candidate..edges[right]]) <= token_budget {
+            if record.estimate_text_tokens(candidate, edges[right]) <= token_budget {
                 left -= 1;
                 grew = true;
             }
@@ -388,7 +409,7 @@ fn bounded_sentence_window(
     }
     let mut best_start = edges[left];
     let mut best_end = edges[right];
-    if best_start >= best_end || estimate_tokens(&text[best_start..best_end]) > token_budget {
+    if best_start >= best_end || record.estimate_text_tokens(best_start, best_end) > token_budget {
         let match_width = focus_end.saturating_sub(focus_start).max(1);
         let width_bytes = token_budget.saturating_mul(4).max(match_width + 2);
         let center = (focus_start + focus_end) / 2;
@@ -411,7 +432,7 @@ fn bounded_sentence_window(
             best_end = focus_end;
         }
         let fitted = trim_centered_window_to_budget(
-            text,
+            record,
             best_start,
             best_end,
             focus_start,
@@ -419,7 +440,7 @@ fn bounded_sentence_window(
             token_budget,
         );
         let snapped = snap_window_boundaries(
-            text,
+            record,
             fitted.0,
             fitted.1,
             focus_start,
@@ -428,9 +449,10 @@ fn bounded_sentence_window(
         );
         best_start = snapped.0;
         best_end = snapped.1;
-        if best_start < best_end && estimate_tokens(&text[best_start..best_end]) > token_budget {
+        if best_start < best_end && record.estimate_text_tokens(best_start, best_end) > token_budget
+        {
             let refitted = trim_centered_window_to_budget(
-                text,
+                record,
                 best_start,
                 best_end,
                 focus_start,
@@ -467,14 +489,16 @@ fn extract_one(
     let end_line = line_index_at(record, original_end.saturating_sub(1).max(original_start));
     let mut left = start_line;
     let mut right = end_line;
+    let densities = line_densities(engine, record);
+    let density_at = |line: usize| densities.get(line).copied().unwrap_or(0.0);
 
     loop {
         let mut best: Option<(usize, bool, f64)> = None;
         if left > 0 {
-            best = Some((left - 1, true, line_density(engine, record, left - 1)));
+            best = Some((left - 1, true, density_at(left - 1)));
         }
         if right + 1 < record.line_starts.len() {
-            let density = line_density(engine, record, right + 1);
+            let density = density_at(right + 1);
             let replace = best.is_none_or(|(_, _, best_density)| density > best_density);
             if replace {
                 best = Some((right + 1, false, density));
@@ -484,7 +508,7 @@ fn extract_one(
         let (candidate_left, candidate_right) = if before { (line, right) } else { (left, line) };
         let (byte_start, _) = line_bounds(record, candidate_left);
         let (_, byte_end) = line_bounds(record, candidate_right);
-        if estimate_tokens(&record.text[byte_start..byte_end]) > token_budget {
+        if record.estimate_text_tokens(byte_start, byte_end) > token_budget {
             break;
         }
         left = candidate_left;
@@ -493,11 +517,11 @@ fn extract_one(
 
     let (mut byte_start, mut byte_end) =
         (line_bounds(record, left).0, line_bounds(record, right).1);
-    if estimate_tokens(&record.text[byte_start..byte_end]) > token_budget {
+    if record.estimate_text_tokens(byte_start, byte_end) > token_budget {
         let outer_start = byte_start;
         let outer_end = byte_end;
         let fitted = bounded_sentence_window(
-            &record.text,
+            record,
             outer_start,
             outer_end,
             original_start,
@@ -545,15 +569,16 @@ fn anchor_group_key(engine: &SpanEngine, anchor: &SpanAnchor) -> RenderGroupKey 
         .unwrap_or_default()
 }
 
-/// Token ceiling for one compact group header, brackets and newline included.
+/// Token ceiling for the variable tag/date body of one compact group header.
 ///
 /// A full `[source | timestamp_label]` banner costs ~30 tokens on dialogue
 /// corpora whose `source` is `corpus/session_id`; at `budget_tokens <= 800`
 /// that header eats more than every span body it introduces. The compact form
 /// keeps a deterministic short tag (plus a date only when it fits) under this
 /// ceiling while the span record still carries the full `source`, `session_id`,
-/// `timestamp_label`, and `line_start..line_end` bounds.
-pub const COMPACT_HEADER_TOKEN_CAP: usize = 6;
+/// `timestamp_label`, and `line_start..line_end` bounds. Fixed bracket/newline
+/// framing is still included in exact render packing.
+pub const COMPACT_HEADER_TOKEN_CAP: usize = 8;
 
 pub fn compact_header_enabled(budget_tokens: usize) -> bool {
     budget_tokens <= 800
@@ -603,9 +628,9 @@ fn digit_runs(text: &str) -> Vec<&str> {
 }
 
 /// Short deterministic group tag: the trailing path segment of `source` (the
-/// same string the render groups on), falling back to `session_id`. Long
-/// segments collapse to their leading alphanumeric run or, when that still
-/// costs too many tokens, to run initials.
+/// same string the render groups on), falling back to `session_id`. Recognizable
+/// basenames are preferred in full; only overlong or token-expensive names fall
+/// back to progressively shorter alphanumeric prefixes and then initials.
 pub(crate) fn compact_group_tag(source: &str, session_id: Option<&str>) -> String {
     let raw = match last_path_segment(source) {
         segment if !segment.is_empty() => segment,
@@ -617,7 +642,15 @@ pub(crate) fn compact_group_tag(source: &str, session_id: Option<&str>) -> Strin
     }
     let runs = ascii_alnum_runs(segment);
     let mut candidates: Vec<String> = Vec::new();
-    candidates.push(segment.chars().take(16).collect());
+    candidates.push(segment.chars().take(14).collect());
+    if let Some(run) = runs.first() {
+        for width in [14usize, 12, 10, 8, 6, 4, 2] {
+            let candidate: String = run.chars().take(width).collect();
+            if !candidate.is_empty() && !candidates.iter().any(|old| old == &candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
     if runs.len() >= 2 {
         candidates.push(
             runs.iter()
@@ -626,9 +659,6 @@ pub(crate) fn compact_group_tag(source: &str, session_id: Option<&str>) -> Strin
                 .collect(),
         );
     }
-    if let Some(run) = runs.first() {
-        candidates.push(run.chars().take(8).collect());
-    }
     candidates.push(segment.chars().next().map(String::from).unwrap_or_default());
     let mut tag = String::from("?");
     for candidate in candidates {
@@ -636,13 +666,11 @@ pub(crate) fn compact_group_tag(source: &str, session_id: Option<&str>) -> Strin
             continue;
         }
         tag = candidate;
-        if estimate_tokens(&format!("[{tag}]\n")) <= COMPACT_HEADER_TOKEN_CAP {
-            break;
+        if estimate_tokens(&tag) <= COMPACT_HEADER_TOKEN_CAP {
+            return tag;
         }
     }
-    while estimate_tokens(&format!("[{tag}]\n")) > COMPACT_HEADER_TOKEN_CAP
-        && tag.chars().count() > 1
-    {
+    while estimate_tokens(&tag) > COMPACT_HEADER_TOKEN_CAP && tag.chars().count() > 1 {
         let keep = tag.chars().count() - 1;
         tag = tag.chars().take(keep).collect();
     }
@@ -690,7 +718,7 @@ pub fn render_group_header(
     let date = label.and_then(|label| {
         compact_date_candidates(label)
             .into_iter()
-            .find(|date| estimate_tokens(&format!("[{tag} {date}]\n")) <= COMPACT_HEADER_TOKEN_CAP)
+            .find(|date| estimate_tokens(&format!("{tag} {date}")) <= COMPACT_HEADER_TOKEN_CAP)
     });
     match date {
         Some(date) => format!("[{tag} {date}]\n"),
@@ -721,22 +749,15 @@ fn render_item_overhead(budget_tokens: usize) -> usize {
 }
 
 fn fixed_render_overhead(
-    group_key: &RenderGroupKey,
-    group_labels: &FastMap<RenderGroupKey, Option<String>>,
-    group_tokens: &FastMap<RenderGroupKey, f64>,
+    header_overhead: usize,
+    group_already_selected: bool,
     budget_tokens: usize,
 ) -> usize {
     render_item_overhead(budget_tokens)
-        + if group_tokens.contains_key(group_key) {
+        + if group_already_selected {
             0
         } else {
-            render_header_overhead(
-                group_key,
-                group_labels
-                    .get(group_key)
-                    .and_then(|label| label.as_deref()),
-                budget_tokens,
-            )
+            header_overhead
         }
 }
 
@@ -915,37 +936,40 @@ pub fn extract_spans(
         256
     };
     let many_anchors = unique.len() >= 12;
-    let body_for_anchor = |anchor: &SpanAnchor| -> usize {
-        let nonascii_copy = engine
-            .record(anchor.record_index)
-            .and_then(|record| {
-                record
-                    .normalized
-                    .get(anchor.normalized_start..anchor.normalized_end)
-            })
-            .is_some_and(|text| !text.is_ascii());
-        let record_len = engine
-            .record(anchor.record_index)
-            .map(|record| record.text.len())
-            .unwrap_or(0);
-        let long_dialogue_turn = budget_tokens <= 800 && many_anchors && record_len > 256;
-        let long_record = record_len > 512;
-        if budget_tokens <= 800 && nonascii_copy {
-            24
-        } else if long_file_tight {
-            compact_body
-        } else if long_dialogue_turn {
-            8
-        } else if budget_tokens <= 800 && long_record {
-            12
-        } else {
-            compact_body
-        }
-    };
+    let body_costs: Vec<usize> = unique
+        .iter()
+        .map(|anchor| {
+            let nonascii_copy = engine
+                .record(anchor.record_index)
+                .and_then(|record| {
+                    record
+                        .normalized
+                        .get(anchor.normalized_start..anchor.normalized_end)
+                })
+                .is_some_and(|text| !text.is_ascii());
+            let record_len = engine
+                .record(anchor.record_index)
+                .map(|record| record.text.len())
+                .unwrap_or(0);
+            let long_dialogue_turn = budget_tokens <= 800 && many_anchors && record_len > 256;
+            let long_record = record_len > 512;
+            if budget_tokens <= 800 && nonascii_copy {
+                24
+            } else if long_file_tight {
+                compact_body
+            } else if long_dialogue_turn {
+                8
+            } else if budget_tokens <= 800 && long_record {
+                12
+            } else {
+                compact_body
+            }
+        })
+        .collect();
     let gamma = 0.45f64;
     let mut remaining = budget_tokens;
     let mut used = vec![false; unique.len()];
-    let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize)> = Vec::new();
+    let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize, usize)> = Vec::new();
     let group_keys: Vec<RenderGroupKey> = unique
         .iter()
         .map(|anchor| anchor_group_key(engine, anchor))
@@ -969,6 +993,16 @@ pub fn extract_spans(
             }
         }
     }
+    let group_header_overheads: Vec<usize> = group_keys
+        .iter()
+        .map(|key| {
+            render_header_overhead(
+                key,
+                group_labels.get(key).and_then(|label| label.as_deref()),
+                budget_tokens,
+            )
+        })
+        .collect();
     let mut group_tokens: FastMap<RenderGroupKey, f64> = FastMap::default();
 
     loop {
@@ -978,11 +1012,10 @@ pub fn extract_spans(
                 continue;
             }
             let cost = fixed_render_overhead(
-                &group_keys[index],
-                &group_labels,
-                &group_tokens,
+                group_header_overheads[index],
+                group_tokens.contains_key(&group_keys[index]),
                 budget_tokens,
-            ) + body_for_anchor(anchor);
+            ) + body_costs[index];
             if cost > remaining {
                 continue;
             }
@@ -1003,22 +1036,21 @@ pub fn extract_spans(
         used[index] = true;
         let anchor = unique[index];
         let fixed = fixed_render_overhead(
-            &group_keys[index],
-            &group_labels,
-            &group_tokens,
+            group_header_overheads[index],
+            group_tokens.contains_key(&group_keys[index]),
             budget_tokens,
         );
         if remaining <= fixed + 3 {
             break;
         }
-        let allocation = body_for_anchor(&anchor).min(remaining - fixed);
+        let allocation = body_costs[index].min(remaining - fixed);
         if allocation < 4 {
             break;
         }
         let Some(span) = extract_one(engine, anchor, allocation) else {
             continue;
         };
-        if chosen.iter().any(|(_, existing, _)| {
+        if chosen.iter().any(|(_, existing, _, _)| {
             existing.record_index == span.record_index
                 && span.byte_start < existing.byte_end
                 && existing.byte_start < span.byte_end
@@ -1030,7 +1062,7 @@ pub fn extract_spans(
         if cost <= remaining {
             remaining -= cost;
             *group_tokens.entry(group_keys[index].clone()).or_insert(0.0) += text_tokens as f64;
-            chosen.push((anchor, span, allocation));
+            chosen.push((anchor, span, allocation, text_tokens));
         }
         if remaining <= render_item_overhead(budget_tokens) + 5 {
             break;
@@ -1063,7 +1095,10 @@ pub fn extract_spans(
             if remaining < minimum_remaining {
                 break;
             }
-            let (anchor, old_span, allocation) = chosen[position].clone();
+            let (anchor, allocation, old_text_tokens) = {
+                let entry = &chosen[position];
+                (entry.0, entry.2, entry.3)
+            };
             let widened_cap = if tight_budget {
                 tight_widened_cap
             } else {
@@ -1078,11 +1113,12 @@ pub fn extract_spans(
                 continue;
             }
             if let Some(new_span) = extract_one(engine, anchor, target) {
-                let old_cost = estimate_tokens(&old_span.text) + fixed;
-                let new_cost = estimate_tokens(&new_span.text) + fixed;
+                let new_text_tokens = estimate_tokens(&new_span.text);
+                let old_cost = old_text_tokens + fixed;
+                let new_cost = new_text_tokens + fixed;
                 if new_cost > old_cost && new_cost - old_cost <= remaining {
                     remaining -= new_cost - old_cost;
-                    chosen[position] = (anchor, new_span, target);
+                    chosen[position] = (anchor, new_span, target, new_text_tokens);
                     grew = true;
                 }
             }
@@ -1092,7 +1128,7 @@ pub fn extract_spans(
         }
     }
 
-    let mut spans: Vec<_> = chosen.into_iter().map(|(_, span, _)| span).collect();
+    let mut spans: Vec<_> = chosen.into_iter().map(|(_, span, _, _)| span).collect();
     sort_spans_for_render(&mut spans);
     spans
 }
@@ -1156,6 +1192,25 @@ mod tests {
         });
         let after = line_densities(&engine, &engine.records[0]);
         assert_ne!(before, *after);
+    }
+
+    #[test]
+    fn compact_group_tags_preserve_recognizable_basenames() {
+        for (source, session, expected) in [
+            ("src/packer.rs", None, "packer.rs"),
+            ("src/mdl.rs", None, "mdl.rs"),
+            ("memory/S1", Some("S1"), "S1"),
+            ("memory/s12", Some("s12"), "s12"),
+            ("docs/README.ja.md", None, "README.ja.md"),
+        ] {
+            let tag = compact_group_tag(source, session);
+            assert_eq!(tag, expected, "unexpected tag for {source}");
+            assert!(
+                estimate_tokens(&tag) <= COMPACT_HEADER_TOKEN_CAP,
+                "tag {tag:?} exceeds compact header cap"
+            );
+        }
+        assert_ne!(compact_group_tag("docs/README.ja.md", None), "Rjm");
     }
 
     #[test]

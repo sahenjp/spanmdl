@@ -2,16 +2,15 @@ use crate::abstain::{evaluate_abstention, AbstentionReport};
 use crate::fork::{detect_state_diffs, StateDiff};
 use crate::model::{
     estimate_tokens, high_surprisal_motifs, normalize_text, same_local_line, same_record_context,
-    seed_key, FastMap, SpanEngine, TIMESTAMP_POSITION_FLAG,
+    seed_key, FastMap, SeedLookupScratch, SpanEngine, TIMESTAMP_POSITION_FLAG,
 };
 use crate::span::{
-    compact_group_tag, compact_header_enabled, extract_spans, matched_local_window_text,
+    compact_group_tag, compact_header_enabled, extract_spans, matched_local_window_range,
     near_duplicate_window_texts, render_group_header, sort_spans_for_render, ExtractedSpan,
     SpanAnchor,
 };
 use serde::Serialize;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 const ALPHA: f64 = 0.18;
 const MAX_QUERY_SEEDS: usize = 24;
@@ -229,29 +228,51 @@ fn extend_match(
     seed_length: usize,
 ) -> Option<(usize, usize, usize, usize)> {
     let mut record_end = record_start.checked_add(seed_length)?;
-    if query.get(query_start..query_end)? != record.get(record_start..record_end)? {
+    if query.as_bytes().get(query_start..query_end)?
+        != record.as_bytes().get(record_start..record_end)?
+    {
         return None;
     }
-    while let Some((qc, qwidth)) = next_char(query, query_end) {
-        let Some((rc, rwidth)) = next_char(record, record_end) else {
-            break;
-        };
-        if qc != rc {
-            break;
-        }
-        query_end += qwidth;
-        record_end += rwidth;
+
+    // Bytewise prefix/suffix expansion uses memcmp-style contiguous scans and
+    // then backs off partial UTF-8 sequences. That is equivalent to the former
+    // char-at-a-time loop because both anchors begin on char boundaries.
+    let query_bytes = query.as_bytes();
+    let record_bytes = record.as_bytes();
+    let mut common = 0usize;
+    while query_end + common < query.len()
+        && record_end + common < record.len()
+        && query_bytes[query_end + common] == record_bytes[record_end + common]
+    {
+        common += 1;
     }
-    while let Some((qc, qprev)) = previous_char(query, query_start) {
-        let Some((rc, rprev)) = previous_char(record, record_start) else {
-            break;
-        };
-        if qc != rc {
-            break;
-        }
-        query_start = qprev;
-        record_start = rprev;
+    let mut extended_query_end = query_end + common;
+    let mut extended_record_end = record_end + common;
+    while extended_query_end > query_end && !query.is_char_boundary(extended_query_end) {
+        extended_query_end -= 1;
+        extended_record_end -= 1;
     }
+    query_end = extended_query_end;
+    record_end = extended_record_end;
+
+    let mut common = 0usize;
+    while common < query_start
+        && common < record_start
+        && query_bytes[query_start - 1 - common] == record_bytes[record_start - 1 - common]
+    {
+        common += 1;
+    }
+    let mut extended_query_start = query_start - common;
+    let mut extended_record_start = record_start - common;
+    while extended_query_start < query_start
+        && (!query.is_char_boundary(extended_query_start)
+            || !record.is_char_boundary(extended_record_start))
+    {
+        extended_query_start += 1;
+        extended_record_start += 1;
+    }
+    query_start = extended_query_start;
+    record_start = extended_record_start;
 
     while query_start < query_end {
         let Some((qc, qwidth)) = next_char(query, query_start) else {
@@ -282,26 +303,42 @@ fn extend_match(
     (query_start < query_end).then_some((query_start, query_end, record_start, record_end))
 }
 
-fn static_gain(analysis: &QueryAnalysis, matches: &[MatchedRange]) -> f64 {
+fn static_gain(
+    analysis: &QueryAnalysis,
+    matches: &[MatchedRange],
+    intervals: &mut Vec<(usize, usize)>,
+) -> f64 {
     if matches.is_empty() {
         return 0.0;
     }
-    let mut covered = vec![false; analysis.normalized.len() + 1];
+    intervals.clear();
+    intervals.extend(
+        matches
+            .iter()
+            .map(|item| (item.query_start, item.query_end)),
+    );
+    intervals.sort_unstable();
     let mut copy_total = 0.0;
     for item in matches {
-        for covered_byte in covered
-            .iter_mut()
-            .take(item.query_end)
-            .skip(item.query_start)
-        {
-            *covered_byte = true;
-        }
         copy_total += item.copy_cost_per_byte * (item.query_end - item.query_start) as f64;
     }
-    let bits: f64 = (0..analysis.normalized.len())
-        .filter(|&byte| covered[byte])
-        .map(|byte| f64::from(analysis.byte_bits[byte]))
-        .sum();
+    let mut bits = 0.0;
+    let mut covered_start: Option<usize> = None;
+    let mut covered_end = 0usize;
+    for (start, end) in intervals.drain(..) {
+        if let Some(merge_start) = covered_start {
+            if start <= covered_end {
+                covered_end = covered_end.max(end);
+                continue;
+            }
+            bits += analysis.bits(merge_start, covered_end);
+        }
+        covered_start = Some(start);
+        covered_end = end;
+    }
+    if let Some(start) = covered_start {
+        bits += analysis.bits(start, covered_end);
+    }
     bits - copy_total
 }
 
@@ -433,8 +470,12 @@ fn clip_to_uncovered(
 
 fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
     type SeedHit = (usize, usize, usize, usize, usize, bool);
-    let mut hits_by_record: FastMap<usize, Vec<SeedHit>> = FastMap::default();
+    let mut hits_by_record: FastMap<usize, Vec<SeedHit>> = FastMap::with_capacity_and_hasher(
+        engine.record_count().min(candidate_limit(engine)).max(8),
+        Default::default(),
+    );
     let seeds = select_query_seeds(analysis);
+    let mut lookup_scratch = SeedLookupScratch::default();
     let record_count = engine.record_count().max(1);
     let limit = posting_limit(engine);
     let seed_dfs: Vec<usize> = seeds
@@ -453,29 +494,38 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
         if has_rare_seed && df_rate > 0.35 {
             continue;
         }
-        let (hits, df) = engine.seeds.lookup(seed.key, limit);
+        let df = engine
+            .seeds
+            .lookup_into(seed.key, limit, &mut lookup_scratch);
         let seed_length = seed.end - seed.start;
-        for (record_index, raw_position) in hits {
+        for &(record_index, raw_position) in lookup_scratch.hits() {
             let timestamp = (raw_position as u32 & TIMESTAMP_POSITION_FLAG) != 0;
             let record_position = raw_position & !(TIMESTAMP_POSITION_FLAG as usize);
-            hits_by_record.entry(record_index).or_default().push((
-                seed.start,
-                seed.end,
-                record_position,
-                df,
-                seed_length,
-                timestamp,
-            ));
+            hits_by_record
+                .entry(record_index)
+                .or_insert_with(|| Vec::with_capacity(4))
+                .push((
+                    seed.start,
+                    seed.end,
+                    record_position,
+                    df,
+                    seed_length,
+                    timestamp,
+                ));
         }
     }
 
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(hits_by_record.len());
+    let mut gain_intervals = Vec::new();
+    let mut best_by_diagonal: FastMap<(isize, bool), SeedHit> = FastMap::default();
+    let mut diagonal_hits: Vec<SeedHit> = Vec::new();
     for (record_index, hits) in hits_by_record {
         let Some(record) = engine.record(record_index) else {
             continue;
         };
         let mut matches = Vec::new();
-        let mut best_by_diagonal: FastMap<(isize, bool), SeedHit> = FastMap::default();
+        best_by_diagonal.clear();
+        diagonal_hits.clear();
         for hit in hits {
             let (query_start, _, record_position, df, _, timestamp) = hit;
             let diagonal = (record_position as isize - query_start as isize, timestamp);
@@ -486,9 +536,11 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
                 best_by_diagonal.insert(diagonal, hit);
             }
         }
-        let mut diagonal_hits: Vec<_> = best_by_diagonal.into_values().collect();
+        diagonal_hits.extend(best_by_diagonal.values().copied());
         diagonal_hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.5.cmp(&b.5)));
-        for (query_start, query_end, record_position, df, seed_length, timestamp) in diagonal_hits {
+        for (query_start, query_end, record_position, df, seed_length, timestamp) in
+            diagonal_hits.iter().copied()
+        {
             let match_text = if timestamp {
                 record.normalized_timestamp.as_deref()
             } else {
@@ -497,6 +549,31 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
             let Some(match_text) = match_text else {
                 continue;
             };
+            let window_len = match_text.len().clamp(2, LOCAL_WINDOW_BYTES);
+            // A compressed copy must pay for both its displacement in the
+            // local window and the corpus-relative rarity of the seed that
+            // found it. The rarity denominator keeps the cost invariant
+            // when the same proportional corpus grows from tens to
+            // thousands of records. Very small corpora keep the prior raw
+            // document-frequency cost before relative frequencies become
+            // meaningful, while the scaled window term keeps an
+            // isolated three-byte ASCII coincidence approximately
+            // bit-neutral and preserves the large positive gain of
+            // contiguous symbols and CJK phrases.
+            let copy_total = 1.35 * (window_len as f64).log2() + rarity_copy_cost(df, record_count);
+            let backward_room = query_start.min(record_position);
+            let forward_room = (analysis.normalized.len() - query_end).min(
+                match_text
+                    .len()
+                    .saturating_sub(record_position.saturating_add(seed_length)),
+            );
+            let max_bits = analysis.bits(
+                query_start - backward_room,
+                (query_end + forward_room).min(analysis.normalized.len()),
+            );
+            if max_bits <= copy_total {
+                continue;
+            }
             if let Some((qs, qe, rs, re)) = extend_match(
                 &analysis.normalized,
                 match_text,
@@ -505,20 +582,7 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
                 record_position,
                 seed_length,
             ) {
-                let window_len = match_text.len().clamp(2, LOCAL_WINDOW_BYTES);
                 let byte_length = (qe - qs).max(1) as f64;
-                // A compressed copy must pay for both its displacement in the
-                // local window and the corpus-relative rarity of the seed that
-                // found it. The rarity denominator keeps the cost invariant
-                // when the same proportional corpus grows from tens to
-                // thousands of records. Very small corpora keep the prior raw
-                // document-frequency cost before relative frequencies become
-                // meaningful, while the scaled window term keeps an
-                // isolated three-byte ASCII coincidence approximately
-                // bit-neutral and preserves the large positive gain of
-                // contiguous symbols and CJK phrases.
-                let copy_total =
-                    1.35 * (window_len as f64).log2() + rarity_copy_cost(df, record_count);
                 let copy_cost_per_byte = copy_total / byte_length;
                 let weight = analysis.bits(qs, qe) - copy_total;
                 if weight <= 0.0 {
@@ -617,7 +681,7 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
                     end += 1;
                 }
                 let group: Vec<_> = matches[start..end].to_vec();
-                let gain = static_gain(analysis, &group);
+                let gain = static_gain(analysis, &group, &mut gain_intervals);
                 let contiguous: usize = group
                     .iter()
                     .map(|item| item.query_end - item.query_start)
@@ -637,7 +701,7 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
         }
         matches.extend(timestamp_matches);
         matches.truncate(12);
-        let gain = static_gain(analysis, &matches);
+        let gain = static_gain(analysis, &matches, &mut gain_intervals);
         if gain > 0.0 {
             candidates.push(Candidate {
                 record_index,
@@ -661,12 +725,11 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
     candidates
 }
 
-fn apply_associative_pulses(
+fn apply_associative_pulse_list(
     engine: &SpanEngine,
-    analysis: &QueryAnalysis,
     mut candidates: Vec<Candidate>,
+    pulses: Vec<(usize, AssociativePulse)>,
 ) -> Vec<Candidate> {
-    let pulses = associative_pulses(engine, analysis);
     for (record_index, pulse) in pulses {
         if let Some(candidate) = candidates
             .iter_mut()
@@ -694,6 +757,15 @@ fn apply_associative_pulses(
     });
     candidates.truncate(candidate_limit(engine));
     candidates
+}
+
+fn apply_associative_pulses(
+    engine: &SpanEngine,
+    analysis: &QueryAnalysis,
+    candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    let pulses = associative_pulses(engine, analysis);
+    apply_associative_pulse_list(engine, candidates, pulses)
 }
 
 pub(crate) fn retrieve_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
@@ -953,21 +1025,21 @@ fn exact_duplicate_selected(
     })
 }
 
-type WindowCache = FastMap<(usize, usize, usize), Rc<str>>;
+type WindowCache = FastMap<(usize, usize, usize), (usize, usize)>;
 
 fn cached_matched_window(
     engine: &SpanEngine,
     cache: &mut WindowCache,
     record_index: usize,
     focus: (usize, usize),
-) -> Option<Rc<str>> {
+) -> Option<(usize, usize)> {
     let key = (record_index, focus.0, focus.1);
     if let Some(window) = cache.get(&key) {
-        return Some(window.clone());
+        return Some(*window);
     }
     let record = engine.record(record_index)?;
-    let window: Rc<str> = matched_local_window_text(record, focus.0, focus.1).into();
-    cache.insert(key, window.clone());
+    let window = matched_local_window_range(record, focus.0, focus.1);
+    cache.insert(key, window);
     Some(window)
 }
 
@@ -999,6 +1071,7 @@ fn near_duplicate_selected(
     else {
         return false;
     };
+    let window_text = &record.normalized[window.0..window.1];
     anchors.iter().any(|anchor| {
         let Some(other) = engine.record(anchor.record_index) else {
             return false;
@@ -1014,7 +1087,14 @@ fn near_duplicate_selected(
         else {
             return false;
         };
-        near_duplicate_window_texts(record, focus, &window, other, other_focus, &other_window)
+        near_duplicate_window_texts(
+            record,
+            focus,
+            window_text,
+            other,
+            other_focus,
+            &other.normalized[other_window.0..other_window.1],
+        )
     })
 }
 
@@ -1037,6 +1117,26 @@ fn absorb_candidate_coverage(
             let reduced = retention * initial + (1.0 - retention) * item.copy_cost_per_byte;
             residual[byte] = initial.min(reduced);
             covered[byte] = true;
+        }
+    }
+}
+
+fn refresh_marginal_gains(
+    analysis: &QueryAnalysis,
+    candidates: &[Candidate],
+    residual: &[f64],
+    changed: &[MatchedRange],
+    marginal_gains: &mut [f64],
+) {
+    for (index, candidate) in candidates.iter().enumerate() {
+        let overlaps = candidate.matches.iter().any(|item| {
+            changed.iter().any(|changed_item| {
+                item.query_start < changed_item.query_end
+                    && changed_item.query_start < item.query_end
+            })
+        });
+        if overlaps {
+            marginal_gains[index] = marginal_gain(analysis, candidate, residual);
         }
     }
 }
@@ -1076,6 +1176,10 @@ pub(crate) fn select_anchors(
             }
         }
     }
+    let mut marginal_gains: Vec<f64> = candidates
+        .iter()
+        .map(|candidate| marginal_gain(analysis, candidate, &residual))
+        .collect();
     let mut window_cache = WindowCache::default();
     while anchors.len() < max_anchors {
         let mut best: Option<(usize, f64)> = None;
@@ -1083,7 +1187,7 @@ pub(crate) fn select_anchors(
             if chosen[index] {
                 continue;
             }
-            let gain = marginal_gain(analysis, candidate, &residual)
+            let gain = marginal_gains[index]
                 + 0.60 * candidate.static_gain
                 + neighborhood_gain[index]
                 + candidate.associative_gain
@@ -1117,6 +1221,13 @@ pub(crate) fn select_anchors(
         let candidate = &candidates[index];
         let adds_query_bytes = adds_new_query_bytes(candidate, &covered);
         absorb_candidate_coverage(analysis, candidate, &mut residual, &mut covered);
+        refresh_marginal_gains(
+            analysis,
+            candidates,
+            &residual,
+            &candidate.matches,
+            &mut marginal_gains,
+        );
         anchors.push(SelectedAnchor {
             record_index: candidate.record_index,
             matches: candidate.matches.iter().copied().take(5).collect(),
@@ -1139,7 +1250,7 @@ pub(crate) fn select_anchors(
             {
                 continue;
             }
-            let base_gain = marginal_gain(analysis, candidate, &residual)
+            let base_gain = marginal_gains[index]
                 + 0.60 * candidate.static_gain
                 + neighborhood_gain[index]
                 + candidate.associative_gain
@@ -1190,6 +1301,13 @@ pub(crate) fn select_anchors(
         let candidate = &candidates[index];
         let adds_query_bytes = adds_new_query_bytes(candidate, &covered);
         absorb_candidate_coverage(analysis, candidate, &mut residual, &mut covered);
+        refresh_marginal_gains(
+            analysis,
+            candidates,
+            &residual,
+            &candidate.matches,
+            &mut marginal_gains,
+        );
         anchors.push(SelectedAnchor {
             record_index: candidate.record_index,
             matches: candidate.matches.iter().copied().take(5).collect(),
@@ -1937,24 +2055,39 @@ pub struct SearchOutput {
 pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchOutput {
     let analysis = QueryAnalysis::new(engine, query);
     let mut direct_candidates = retrieve_direct_candidates(engine, &analysis);
-    let candidates = apply_associative_pulses(engine, &analysis, direct_candidates.clone());
     direct_candidates.truncate(candidate_limit(engine));
     let direct_limit = if budget_tokens <= 800 { 64 } else { 180 };
     // Abstention is a counterfactual exact-copy measurement. Ranking for
     // rendering may use associative PMI pulses, but the coverage mask and
     // explained-bit total are computed by an independent direct-only pass.
-    // When a query has no PMI pulse the two passes are identical, so keep the
-    // common hot path single-pass.
-    let has_associative_pulse = candidates
-        .iter()
-        .any(|candidate| candidate.associative_gain > 0.0);
-    let (mut anchors, residual, covered) = if has_associative_pulse {
-        let (_, residual, covered) =
-            select_anchors(engine, &analysis, &direct_candidates, direct_limit, false);
-        let (anchors, _, _) = select_anchors(engine, &analysis, &candidates, direct_limit, false);
-        (anchors, residual, covered)
+    // The exact-copy pass is therefore always single-owner: when no pulse is
+    // present it is also the ranking pass, and when a pulse exists the direct
+    // vector is moved into ranking after all exact-copy measurements below.
+    let (direct_only_anchors, residual, covered) =
+        select_anchors(engine, &analysis, &direct_candidates, direct_limit, false);
+    let forced_missing = fragmented_ascii_tokens(engine, query, &analysis, &direct_candidates);
+    let strong_nonascii_copy = direct_candidates.iter().any(|candidate| {
+        candidate.matches.iter().any(|item| {
+            analysis.normalized[item.query_start..item.query_end]
+                .chars()
+                .fold((0usize, 0usize), |(best, current), c| {
+                    let current = if c.is_alphanumeric() && !c.is_ascii() {
+                        current + 1
+                    } else {
+                        0
+                    };
+                    (best.max(current), current)
+                })
+                .0
+                >= 4
+        })
+    });
+    let pulses = associative_pulses(engine, &analysis);
+    let mut anchors = if pulses.is_empty() {
+        direct_only_anchors
     } else {
-        select_anchors(engine, &analysis, &candidates, direct_limit, false)
+        let candidates = apply_associative_pulse_list(engine, direct_candidates, pulses);
+        select_anchors(engine, &analysis, &candidates, direct_limit, false).0
     };
 
     let bridges = bridge_strings(engine, &analysis, &anchors);
@@ -2007,23 +2140,6 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
         .copied()
         .sum();
     let explained_bits = (initial_total - residual_total).max(0.0);
-    let forced_missing = fragmented_ascii_tokens(engine, query, &analysis, &direct_candidates);
-    let strong_nonascii_copy = direct_candidates.iter().any(|candidate| {
-        candidate.matches.iter().any(|item| {
-            analysis.normalized[item.query_start..item.query_end]
-                .chars()
-                .fold((0usize, 0usize), |(best, current), c| {
-                    let current = if c.is_alphanumeric() && !c.is_ascii() {
-                        current + 1
-                    } else {
-                        0
-                    };
-                    (best.max(current), current)
-                })
-                .0
-                >= 4
-        })
-    });
     let report = evaluate_abstention(
         query,
         &analysis.normalized,
@@ -2042,8 +2158,19 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
     let activated: HashSet<usize> = spans.iter().map(|span| span.record_index).collect();
     let state_diffs = detect_state_diffs(engine, query, &activated);
 
-    let mut render_spans = spans.clone();
-    let mut render_diffs = state_diffs.clone();
+    let abstaining = report.verdict == crate::abstain::Verdict::Abstain;
+    let mut retained_spans = None;
+    let mut render_spans = if abstaining {
+        retained_spans = Some(spans);
+        Vec::new()
+    } else {
+        spans
+    };
+    let mut render_diffs = if abstaining {
+        Vec::new()
+    } else {
+        state_diffs.clone()
+    };
     let mut render_report = report.clone();
     sort_spans_for_render(&mut render_spans);
     let mut rendered =
@@ -2069,13 +2196,17 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
     }
     truncate_to_budget(&mut rendered, budget_tokens);
     let estimated_tokens = estimate_tokens(&rendered);
-    let spans = render_spans;
+    let output_spans = if abstaining {
+        retained_spans.unwrap_or_default()
+    } else {
+        render_spans
+    };
 
     SearchOutput {
         query: query.to_owned(),
         budget_tokens,
         estimated_tokens,
-        spans,
+        spans: output_spans,
         state_diffs,
         verdict: report.verdict,
         confidence: report.confidence,
@@ -2109,6 +2240,123 @@ mod tests {
     }
 
     #[test]
+    fn bytewise_extension_preserves_exact_match_coordinates() {
+        let extended = extend_match(
+            "where does alice live?",
+            "alice lives in austin. her badge is ax-17.",
+            18,
+            21,
+            7,
+            3,
+        );
+        assert_eq!(extended, Some((11, 21, 0, 10)));
+    }
+
+    fn reference_extend_match(
+        query: &str,
+        record: &str,
+        mut query_start: usize,
+        mut query_end: usize,
+        mut record_start: usize,
+        seed_length: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let mut record_end = record_start.checked_add(seed_length)?;
+        if query.get(query_start..query_end)? != record.get(record_start..record_end)? {
+            return None;
+        }
+        while let Some((qc, qwidth)) = next_char(query, query_end) {
+            let Some((rc, rwidth)) = next_char(record, record_end) else {
+                break;
+            };
+            if qc != rc {
+                break;
+            }
+            query_end += qwidth;
+            record_end += rwidth;
+        }
+        while let Some((qc, qprev)) = previous_char(query, query_start) {
+            let Some((rc, rprev)) = previous_char(record, record_start) else {
+                break;
+            };
+            if qc != rc {
+                break;
+            }
+            query_start = qprev;
+            record_start = rprev;
+        }
+        while query_start < query_end {
+            let Some((qc, qwidth)) = next_char(query, query_start) else {
+                break;
+            };
+            if !qc.is_whitespace() {
+                break;
+            }
+            let Some((_, rwidth)) = next_char(record, record_start) else {
+                break;
+            };
+            query_start += qwidth;
+            record_start += rwidth;
+        }
+        while query_end > query_start {
+            let Some((qc, qprev)) = previous_char(query, query_end) else {
+                break;
+            };
+            if !qc.is_whitespace() {
+                break;
+            }
+            let Some((_, rprev)) = previous_char(record, record_end) else {
+                break;
+            };
+            query_end = qprev;
+            record_end = rprev;
+        }
+        (query_start < query_end).then_some((query_start, query_end, record_start, record_end))
+    }
+
+    #[test]
+    fn bytewise_extension_matches_char_reference_including_unicode() {
+        let cases = [
+            (
+                "where does alice live?",
+                "alice lives in austin. her badge is ax-17.",
+                18,
+                21,
+                7,
+            ),
+            (
+                "zx量子コンパイラ alpha",
+                "noise zx量子コンパイラβ evidence",
+                5,
+                11,
+                11,
+            ),
+            ("emoji 😀compile suffix", "pre 😀compiler suffix", 6, 11, 4),
+        ];
+        for (query, record, query_start, query_end, record_start) in cases {
+            let seed_length = query_end - query_start;
+            assert_eq!(
+                extend_match(
+                    query,
+                    record,
+                    query_start,
+                    query_end,
+                    record_start,
+                    seed_length
+                ),
+                reference_extend_match(
+                    query,
+                    record,
+                    query_start,
+                    query_end,
+                    record_start,
+                    seed_length
+                ),
+                "mismatch for query={query:?} record={record:?}"
+            );
+        }
+    }
+
+    #[test]
     fn retrieves_exact_substring_anchor() {
         let engine = engine_fixture();
         let output = search(&engine, "Where is the Zebraxylophone QX-9317?", 500);
@@ -2122,6 +2370,21 @@ mod tests {
         let engine = engine_fixture();
         let output = search(&engine, "What is the Xylophonezebra ZX-8888?", 500);
         assert_ne!(output.verdict, crate::abstain::Verdict::Grounded);
+    }
+
+    #[test]
+    fn abstain_rendering_omits_fallback_spans_but_keeps_json_spans() {
+        let engine = engine_fixture();
+        let output = search(&engine, "What is the Xylophonezebra ZX-8888?", 500);
+        assert_eq!(output.verdict, crate::abstain::Verdict::Abstain);
+        assert!(!output.spans.is_empty());
+        assert!(output
+            .spans
+            .iter()
+            .any(|span| span.text.contains("Zebraxylophone")));
+        assert!(!output.rendered.contains("Zebraxylophone"));
+        assert!(!output.rendered.contains("blue box"));
+        assert!(output.rendered.contains("[Verdict] Abstain"));
     }
 
     #[test]

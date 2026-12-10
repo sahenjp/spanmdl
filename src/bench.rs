@@ -1540,6 +1540,21 @@ mod tests {
                             "dia_id": "D1:2",
                             "text": "I collect pinecone miniatures.",
                             "blip_caption": null
+                        },
+                        {
+                            "speaker": "Bob",
+                            "dia_id": "D1:3",
+                            "text": concat!(
+                                "Where does the cycling club meet on Saturdays? ",
+                                "Where does the pottery class meet in the evening? ",
+                                "Where does your sister live after her move? ",
+                                "The neighborhood has a bakery, a library, and a small park. ",
+                                "We talked about housing, badges, hobbies, and weekend plans. ",
+                                "My friends often ask where I live and what I collect. ",
+                                "Conversations about where people live are common in this group. ",
+                                "I usually answer questions about home, work, and travel directly."
+                            ),
+                            "blip_caption": null
                         }
                     ]
                 },
