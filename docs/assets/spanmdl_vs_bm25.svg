@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="720" viewBox="0 0 1120 720">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<g font-family="Inter, Arial, Helvetica, sans-serif">
+<text x="40.00" y="45.00" font-size="24" fill="#1f2933" text-anchor="start" font-weight="650">spanmdl versus same-machine Okapi BM25</text>
+<text x="40.00" y="72.00" font-size="14" fill="#5f6b76" text-anchor="start" font-weight="400">Strict answerable accuracy by benchmark and context budget</text>
+<rect x="820.00" y="36.00" width="18.00" height="10" rx="2" fill="#1769aa"/>
+<text x="845.00" y="47.00" font-size="13" fill="#1f2933" text-anchor="start" font-weight="400">spanmdl</text>
+<rect x="932.00" y="36.00" width="18.00" height="10" rx="2" fill="#98a2ad"/>
+<text x="957.00" y="47.00" font-size="13" fill="#1f2933" text-anchor="start" font-weight="400">Okapi BM25</text>
+<line x1="292.00" y1="124" x2="292.00" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="292.00" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">0%</text>
+<line x1="436.80" y1="124" x2="436.80" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="436.80" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">20%</text>
+<line x1="581.60" y1="124" x2="581.60" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="581.60" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">40%</text>
+<line x1="726.40" y1="124" x2="726.40" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="726.40" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">60%</text>
+<line x1="871.20" y1="124" x2="871.20" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="871.20" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">80%</text>
+<line x1="1016.00" y1="124" x2="1016.00" y2="650" stroke="#dbe1e7" stroke-width="1"/>
+<text x="1016.00" y="676.00" font-size="12" fill="#5f6b76" text-anchor="middle" font-weight="400">100%</text>
+<text x="40.00" y="177.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">Codebase answerable @500</text>
+<rect x="292.00" y="147.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="173.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="147.00" width="724.00" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="173.00" width="579.20" height="20" rx="3" fill="#98a2ad"/>
+<text x="1023.00" y="161.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">100.0%</text>
+<text x="878.20" y="187.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">80.0%</text>
+<text x="40.00" y="249.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LoCoMo @4500</text>
+<rect x="292.00" y="219.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="245.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="219.00" width="566.17" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="245.00" width="477.84" height="20" rx="3" fill="#98a2ad"/>
+<text x="865.17" y="233.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">78.2%</text>
+<text x="776.84" y="259.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">66.0%</text>
+<text x="40.00" y="321.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LoCoMo @500</text>
+<rect x="292.00" y="291.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="317.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="291.00" width="551.69" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="317.00" width="365.62" height="20" rx="3" fill="#98a2ad"/>
+<text x="850.69" y="305.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">76.2%</text>
+<text x="664.62" y="331.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">50.5%</text>
+<text x="40.00" y="393.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LongMemEval-S @4500</text>
+<rect x="292.00" y="363.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="389.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="363.00" width="583.54" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="389.00" width="533.59" height="20" rx="3" fill="#98a2ad"/>
+<text x="882.54" y="377.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">80.6%</text>
+<text x="832.59" y="403.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">73.7%</text>
+<text x="40.00" y="465.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LongMemEval-S @500</text>
+<rect x="292.00" y="435.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="461.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="435.00" width="558.93" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="461.00" width="323.63" height="20" rx="3" fill="#98a2ad"/>
+<text x="857.93" y="449.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">77.2%</text>
+<text x="622.63" y="475.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">44.7%</text>
+<text x="40.00" y="537.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LongMemEval-M 500 Qs @4500</text>
+<rect x="292.00" y="507.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="533.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="507.00" width="487.98" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="533.00" width="445.98" height="20" rx="3" fill="#98a2ad"/>
+<text x="786.98" y="521.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">67.4%</text>
+<text x="744.98" y="547.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">61.6%</text>
+<text x="40.00" y="609.00" font-size="14" fill="#1f2933" text-anchor="start" font-weight="400">LongMemEval-M 500 Qs @500</text>
+<rect x="292.00" y="579.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="605.00" width="724.00" height="20" rx="3" fill="#eef2f5"/>
+<rect x="292.00" y="579.00" width="474.94" height="20" rx="3" fill="#1769aa"/>
+<rect x="292.00" y="605.00" width="288.88" height="20" rx="3" fill="#98a2ad"/>
+<text x="773.94" y="593.00" font-size="12" fill="#1f2933" text-anchor="start" font-weight="400">65.6%</text>
+<text x="587.88" y="619.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">39.9%</text>
+<line x1="292" y1="124" x2="292" y2="650" stroke="#1f2933" stroke-width="1.2"/>
+<text x="40.00" y="698.00" font-size="12" fill="#5f6b76" text-anchor="start" font-weight="400">Higher is better. Values are measured strict accuracy.</text>
+</g>
+</svg>

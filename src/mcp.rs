@@ -265,13 +265,32 @@ impl McpServer {
             return Some(error(Value::Null, -32600, "request must be a JSON object"));
         }
         let notification = message.get("id").is_none();
-        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let raw_id = message.get("id");
+        let id = raw_id.cloned().unwrap_or(Value::Null);
+        if raw_id.is_some_and(|value| !value.is_null() && !value.is_string() && !value.is_number())
+        {
+            return Some(error(
+                Value::Null,
+                -32600,
+                "id must be a string, number, or null",
+            ));
+        }
         if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return (!notification).then(|| error(id, -32600, "jsonrpc must be exactly 2.0"));
+            return Some(error(id, -32600, "jsonrpc must be exactly 2.0"));
         }
         let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return (!notification).then(|| error(id, -32600, "request requires a method string"));
+            return Some(error(id, -32600, "request requires a method string"));
         };
+        if message
+            .get("params")
+            .is_some_and(|params| !params.is_null() && !params.is_object() && !params.is_array())
+        {
+            return Some(error(
+                id,
+                -32600,
+                "params must be an object, array, or null when present",
+            ));
+        }
         let response = match method {
             "initialize" => Some(result(
                 id,
@@ -382,6 +401,67 @@ mod tests {
         assert!(server
             .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .is_none());
+    }
+
+    #[test]
+    fn missing_request_members_are_invalid_even_without_an_id() {
+        let mut server = McpServer::new(None).expect("server");
+        for request in [r#"{}"#, r#"{"jsonrpc":"2.0"}"#] {
+            let response = server
+                .handle_message(request)
+                .expect("invalid request response");
+            assert_eq!(error_code(&response), -32600);
+        }
+    }
+
+    #[test]
+    fn wrong_jsonrpc_version_is_invalid_even_without_an_id() {
+        let mut server = McpServer::new(None).expect("server");
+        let response = server
+            .handle_message(r#"{"jsonrpc":"1.0","method":"ping"}"#)
+            .expect("invalid request response");
+        assert_eq!(error_code(&response), -32600);
+    }
+
+    #[test]
+    fn non_scalar_ids_are_invalid() {
+        let mut server = McpServer::new(None).expect("server");
+        for id in ["[]", "{}", "true", "false"] {
+            let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#);
+            let response = server
+                .handle_message(&request)
+                .expect("invalid request response");
+            assert_eq!(error_code(&response), -32600);
+        }
+    }
+
+    #[test]
+    fn scalar_params_are_invalid() {
+        let mut server = McpServer::new(None).expect("server");
+        for params in [r#""bad""#, "1", "true", "false"] {
+            let request =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{params}}}"#);
+            let response = server
+                .handle_message(&request)
+                .expect("invalid request response");
+            assert_eq!(error_code(&response), -32600);
+        }
+    }
+
+    #[test]
+    fn valid_notifications_with_structured_or_null_params_are_silent() {
+        let mut server = McpServer::new(None).expect("server");
+        for request in [
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":null}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":[]}"#,
+        ] {
+            assert!(
+                server.handle_message(request).is_none(),
+                "valid notification wrote a response: {request}"
+            );
+        }
     }
 
     #[test]

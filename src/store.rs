@@ -1,9 +1,9 @@
-use crate::cli::{collect_files, is_jsonl_path, records_from_bytes};
+use crate::cli::{collect_files, is_jsonl_path, path_dedup_key, records_from_bytes};
 use crate::model::{mix64, RecordInput, SpanEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
 pub struct FileEntry {
     pub size_bytes: u64,
     pub mtime_secs: u64,
+    #[serde(default)]
+    pub mtime_nanos: u32,
     pub content_hash: u64,
 }
 
@@ -41,9 +43,9 @@ pub struct SyncStats {
     pub elapsed_ms: f64,
 }
 
-/// A serializable disk index: the roots it tracks, the `(size, mtime, hash)`
-/// manifest used to skip unchanged files, and the flat record list the engine
-/// is rebuilt from.
+/// A serializable disk index: the roots it tracks, the `(size, mtime seconds,
+/// mtime nanoseconds, hash)` manifest used to skip unchanged files, and the
+/// flat record list the engine is rebuilt from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexStore {
     pub format_version: u32,
@@ -63,13 +65,13 @@ impl Default for IndexStore {
     }
 }
 
-fn mtime_secs(metadata: &fs::Metadata) -> u64 {
+fn mtime_parts(metadata: &fs::Metadata) -> (u64, u32) {
     metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map(|duration| (duration.as_secs(), duration.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 /// Sibling scratch path for the atomic rename. Kept next to the target so the
@@ -131,8 +133,8 @@ impl IndexStore {
     }
 
     /// Walk `paths` and bring the manifest and record list up to date, touching
-    /// only files whose `(size_bytes, mtime_secs)` changed. Records belonging
-    /// to no tracked file (for example ones appended over MCP) survive.
+    /// only files whose `(size_bytes, mtime_secs, mtime_nanos)` changed. Records
+    /// belonging to no tracked file (for example ones appended over MCP) survive.
     pub fn sync_paths(&mut self, paths: &[PathBuf]) -> Result<SyncStats, String> {
         let started = Instant::now();
         if paths.is_empty() {
@@ -142,6 +144,11 @@ impl IndexStore {
                 ..SyncStats::default()
             });
         }
+        let known_root_keys: BTreeSet<String> = self
+            .roots
+            .iter()
+            .map(|root| path_dedup_key(Path::new(root)))
+            .collect();
         for path in paths {
             let display = path.display().to_string();
             if !self.roots.contains(&display) {
@@ -172,19 +179,32 @@ impl IndexStore {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for path in paths {
             let mut files = Vec::new();
-            collect_files(path, &[], &mut files)?;
+            match fs::metadata(path) {
+                Ok(_) => collect_files(path, &[], &mut files)?,
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && (known_root_keys.contains(&path_dedup_key(path))
+                            || self
+                                .manifest
+                                .keys()
+                                .any(|tracked| Path::new(tracked).starts_with(path))) => {}
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
             files.sort();
             for file in files {
                 let display = file.display().to_string();
-                if !seen.insert(display.clone()) {
+                if !seen.insert(path_dedup_key(&file)) {
                     continue;
                 }
                 let metadata =
                     fs::metadata(&file).map_err(|error| format!("{}: {error}", file.display()))?;
                 let size_bytes = metadata.len();
-                let mtime_secs = mtime_secs(&metadata);
+                let (mtime_secs, mtime_nanos) = mtime_parts(&metadata);
                 if let Some(previous) = self.manifest.get(&display) {
-                    if previous.size_bytes == size_bytes && previous.mtime_secs == mtime_secs {
+                    if previous.size_bytes == size_bytes
+                        && previous.mtime_secs == mtime_secs
+                        && previous.mtime_nanos == mtime_nanos
+                    {
                         stats.unchanged += 1;
                         manifest.insert(display.clone(), previous.clone());
                         records.extend(existing.remove(display.as_str()).unwrap_or_default());
@@ -204,6 +224,7 @@ impl IndexStore {
                             FileEntry {
                                 size_bytes,
                                 mtime_secs,
+                                mtime_nanos,
                                 content_hash: hash,
                             },
                         );
@@ -221,6 +242,7 @@ impl IndexStore {
                     FileEntry {
                         size_bytes,
                         mtime_secs,
+                        mtime_nanos,
                         content_hash: hash,
                     },
                 );
@@ -449,6 +471,120 @@ mod tests {
             "deleted file kept its records: {:?}",
             store.records
         );
+    }
+
+    #[test]
+    fn subsecond_same_size_edit_is_detected() {
+        let dir = TempDir::new("subsecond-edit");
+        let file = dir.write("alpha.txt", "alpha fixed-size ledger A");
+        let set_time = |nanos: u32| {
+            let opened = fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .expect("open fixture");
+            opened
+                .set_modified(UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos))
+                .expect("set fixture mtime");
+        };
+        set_time(100_000_000);
+
+        let mut store = IndexStore::default();
+        let first = store
+            .sync_paths(std::slice::from_ref(&file))
+            .expect("first sync");
+        assert_eq!(first.added, 1);
+
+        fs::write(&file, "alpha fixed-size ledger B").expect("same-size edit");
+        set_time(200_000_000);
+        let second = store
+            .sync_paths(std::slice::from_ref(&file))
+            .expect("second sync");
+        assert_eq!(
+            (
+                second.added,
+                second.updated,
+                second.removed,
+                second.unchanged
+            ),
+            (0, 1, 0, 0),
+            "same-size edit within one second was skipped"
+        );
+    }
+
+    #[test]
+    fn deleting_a_directly_tracked_file_root_prunes_it_cleanly() {
+        let dir = TempDir::new("deleted-file-root");
+        let file = dir.write("single.txt", "single directly indexed ledger");
+
+        let mut store = IndexStore::default();
+        let first = store
+            .sync_paths(std::slice::from_ref(&file))
+            .expect("first sync");
+        assert_eq!(first.added, 1);
+        assert_eq!(store.records.len(), 1);
+
+        fs::remove_file(&file).expect("delete tracked root");
+        let second = store
+            .sync_paths(std::slice::from_ref(&file))
+            .expect("deleted root sync");
+        assert_eq!(
+            (
+                second.added,
+                second.updated,
+                second.removed,
+                second.unchanged
+            ),
+            (0, 0, 1, 0)
+        );
+        assert!(store.records.is_empty());
+        assert!(store.manifest.is_empty());
+    }
+
+    #[test]
+    fn an_untracked_missing_root_still_errors() {
+        let dir = TempDir::new("missing-never-tracked");
+        let missing = dir.path().join("never-indexed.txt");
+        let mut store = IndexStore::default();
+        assert!(
+            store.sync_paths(std::slice::from_ref(&missing)).is_err(),
+            "a new missing input path was silently accepted"
+        );
+    }
+
+    #[test]
+    fn overlapping_directory_and_file_inputs_are_deduplicated_identically() {
+        let dir = TempDir::new("overlap");
+        let root = dir.path().to_path_buf();
+        let file = dir.write(
+            "ledger.txt",
+            "The overlapping ledger keeps serial overlap-token-731.",
+        );
+        let paths = vec![root, file];
+
+        let mut fresh = SpanEngine::new();
+        let ingest = ingest_paths(&mut fresh, &paths).expect("fresh ingest");
+        assert_eq!(ingest.files, 1, "overlapping input file was ingested twice");
+        assert_eq!(fresh.records.len(), 1);
+
+        let mut store = IndexStore::default();
+        let sync = store.sync_paths(&paths).expect("store sync");
+        assert_eq!(sync.added, 1);
+        assert_eq!(store.manifest.len(), 1);
+        assert_eq!(store.records.len(), 1);
+        assert_eq!(store.records[0].id, fresh.records[0].id);
+        assert_eq!(store.records[0].source, fresh.records[0].source);
+        assert_eq!(store.records[0].text, fresh.records[0].text);
+
+        for budget in [500usize, 4500usize] {
+            let fresh_output = search(&fresh, "Where is overlap-token-731?", budget);
+            let stored_output =
+                search(&store.build_engine(), "Where is overlap-token-731?", budget);
+            assert_eq!(
+                serde_json::to_string(&stored_output).expect("stored output json"),
+                serde_json::to_string(&fresh_output).expect("fresh output json"),
+                "overlapping inputs produced different search output at budget {budget}"
+            );
+        }
     }
 
     #[test]

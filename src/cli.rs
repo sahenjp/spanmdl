@@ -3,9 +3,21 @@ use crate::model::{is_probably_binary, RecordInput, SpanEngine};
 use crate::store::IndexStore;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Canonical key used only for overlap removal. The original path spelling is
+/// still what gets indexed and reported, while this key makes `dir` plus
+/// `dir/file`, `./` prefixes, redundant separators, and symlinks collapse to
+/// one filesystem object in both direct ingest and persistent-index sync.
+pub(crate) fn path_dedup_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.components().collect::<PathBuf>())
+        .display()
+        .to_string()
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IngestStats {
@@ -159,11 +171,15 @@ pub fn ingest_paths_with_skip(
     extra_skip: &[&str],
 ) -> Result<IngestStats, String> {
     let mut stats = IngestStats::default();
+    let mut seen = BTreeSet::new();
     for path in paths {
         let mut files = Vec::new();
         collect_files(path, extra_skip, &mut files)?;
         files.sort();
         for file in files {
+            if !seen.insert(path_dedup_key(&file)) {
+                continue;
+            }
             ingest_file(engine, &file, &mut stats)?;
         }
     }
@@ -244,8 +260,8 @@ pub fn run_index(paths: &[PathBuf], out: &Path, json: bool) -> Result<(), String
 }
 
 /// Search a persisted `.spanmdl` index. `--sync` refreshes the tracked roots
-/// first; untouched files are still skipped by `(size, mtime)` so a warm index
-/// never re-walks or re-reads unchanged content.
+/// first; untouched files are still skipped by `(size, mtime seconds, mtime
+/// nanoseconds)` so a warm index never re-walks or re-reads unchanged content.
 pub fn run_search_index(
     index_path: &Path,
     query: &str,
