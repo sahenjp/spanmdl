@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-`spanmdl` は Rust 製の単一バイナリで動く検索・メモリエンジンです。依存クレートは `serde` と `serde_json` だけです。設計では次の仕組みを使っていません。
+`spanmdl` は Rust 製の単一バイナリで動く検索・メモリエンジンです。依存クレートは `serde` と `serde_json` だけです。既定の検索経路は決定的で、LLM も埋め込みも使いません。既定の検索経路では次の仕組みを使っていません。
 
 - 固定長チャンク
 - 単語トークナイザや辞書
@@ -22,7 +22,8 @@
 - `src/span.rs`: チャンクを使わず、原文どおりのスパンを動的に抽出します。返されるスパンは元の入力をバイト単位で正確に切り出したものです。
 - `src/fork.rs`: 正規表現を使わない Prefix-Fork `[State Diff]` 検出です。順序付き追記専用ストリーム内で状態を変える更新を識別します。
 - `src/abstain.rs`: 較正済みの棄権ゲートです。証拠が足りないクエリでは、無理に検索する代わりに明示的な `missing_spans` 信号を返します。
-- `src/store.rs`: 永続化される `.spanmdl` ディスク索引です。`(size, mtime の秒, mtime のナノ秒, FNV-1a content hash)` のマニフェストを使い、変更のあったファイルだけを再処理します。保存は一時ファイルと `rename` を使うので、書き込みが中断しても既存索引を壊しません。
+- `src/store.rs`: 永続化される `.spanmdl` ディスク索引です。`(size, mtime の秒, mtime のナノ秒, FNV-1a content hash)` のマニフェストを使い、変更のあったファイルだけを再処理します。増分追加は追記専用の `<index>.wal` JSONL ログへ書き込み、全体保存では一時ファイルと `rename` を使ってスナップショットを更新し、WAL を除去します。
+- `src/embed.rs`: ローカルの OpenAI 互換 `/v1/embeddings` サーバーと平文 HTTP で通信する任意のクライアントです。`--embed-url` を指定しない限り無効で、純粋な MDL 検索が棄権したときだけ動作します。
 
 ## クイックスタート
 
@@ -48,13 +49,22 @@ target/release/spanmdl search --index corpus.spanmdl --query "<query>" --sync
 
 永続索引のインターフェイスは `spanmdl index`、`spanmdl search --index --sync`、`spanmdl mcp --index` です。`spanmdl index` は `added`、`updated`、`removed`、`unchanged`、`records`、索引ファイルのサイズを表示します。変更のないツリーで再実行すると、すべてのファイルが `unchanged` になり、内容は読み直されません。
 
+埋め込みフォールバックは既定では無効です。語形がレコードと重ならないクエリで棄権したときだけ使うには、ローカルの OpenAI 互換埋め込みサーバーを起動し、URL を明示します。
+
+```
+target/release/spanmdl search <path>... --query "<query>" --budget 500 \
+  --embed-url http://127.0.0.1:8080/v1/embeddings --embed-model <model>
+```
+
+フォールバックはクエリと候補レコードを平文のローカル HTTP で埋め込み、コサイン類似度で順位付けし、残っているトークン予算に収まる範囲で最大 3 件の原文どおりの `[Semantic Fallback]` スパンを挿入します。レコード本文は指定したサーバーへ送信されるため、信頼できるローカルサーバーを使ってください。
+
 stdio JSON-RPC 2.0 MCP サーバーを起動します。
 
 ```
 target/release/spanmdl mcp --index corpus.spanmdl
 ```
 
-MCP サーバーは `spanmdl_index_path`、`spanmdl_append`、`spanmdl_search`、`spanmdl_status` を公開します。`--index` を付けると起動時に索引を読み込み、索引化または追加が成功するたびに原子的に書き戻します。
+MCP サーバーは `spanmdl_index_path`、`spanmdl_append`、`spanmdl_search`、`spanmdl_status` を公開します。`--index` を付けると、起動時にスナップショットと `<index>.wal` を読み込みます。索引化に成功するとスナップショットを原子的に更新します。`spanmdl_append` ではスナップショット全体を書き直さず、1 件の JSONL レコードを WAL へすぐに追記します。
 
 LoCoMo 行をエクスポートし、ベンチマークを実行します。
 
@@ -98,9 +108,7 @@ target/release/spanmdl bench --medium-limit 500 --compare-bm25 --code-dir <repo>
 
 ## 既知の制限
 
-- ランタイム索引はメモリ上にあります。`.spanmdl` ファイルはレコードとファイルメタデータを保持する単一ライター用のスナップショットであり、複数ライターのデータベースやメモリマップ済みモデルではありません。
-- 語形がまったく重ならない同義語は、コーパス内に共起関係がなければ埋め込みなしでは解決できません。このエンジンは埋め込みを使いません。
+- ランタイム索引はメモリ上にあります。`.spanmdl` ファイルと追記専用の `<index>.wal` は単一ライター用の永続化形式であり、複数ライターのデータベースやメモリマップ済みモデルではありません。WAL は読み込み時に再生され、次の全体保存で除去されます。
+- 語形がまったく重ならない同義語は、コーパス内に共起関係がなければ既定の検索経路では棄権します。明示的に有効化した `--embed-url` フォールバックでは回復できることがありますが、品質は利用者が選んだローカル埋め込みモデルに依存します。
 - トークン予算にはモデル固有の BPE トークナイザではなく、内蔵の保守的なトークン推定器を使います。
 - 厳しい予算ではコンパクトなグループヘッダが簡素になることがあります。完全なメタデータは JSON 出力に残ります。
-- 静的なコード行の内容が分岐しているだけでも、`[State Diff]` が検出されることがあります。
-- 棄権するクエリでも、`[Verdict]` の前にフォールバックスパンが含まれます。

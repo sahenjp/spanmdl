@@ -1,3 +1,4 @@
+use crate::embed::{apply_embedding_fallback, EmbeddingConfig};
 use crate::mdl::search;
 use crate::model::{is_probably_binary, RecordInput, SpanEngine};
 use crate::store::IndexStore;
@@ -187,12 +188,25 @@ pub fn ingest_paths_with_skip(
 }
 
 pub fn run_search(paths: &[PathBuf], query: &str, budget: usize, json: bool) -> Result<(), String> {
+    run_search_with_embedding(paths, query, budget, json, None)
+}
+
+pub fn run_search_with_embedding(
+    paths: &[PathBuf],
+    query: &str,
+    budget: usize,
+    json: bool,
+    embedding: Option<&EmbeddingConfig>,
+) -> Result<(), String> {
     let started = Instant::now();
     let mut engine = SpanEngine::new();
     let stats = ingest_paths(&mut engine, paths)?;
     let indexed = started.elapsed();
     let query_started = Instant::now();
-    let output = search(&engine, query, budget);
+    let mut output = search(&engine, query, budget);
+    if let Some(config) = embedding {
+        apply_embedding_fallback(&engine, &mut output, config)?;
+    }
     let query_ms = query_started.elapsed().as_secs_f64() * 1000.0;
     if json {
         let wrapped = serde_json::json!({
@@ -269,6 +283,17 @@ pub fn run_search_index(
     json: bool,
     sync: bool,
 ) -> Result<(), String> {
+    run_search_index_with_embedding(index_path, query, budget, json, sync, None)
+}
+
+pub fn run_search_index_with_embedding(
+    index_path: &Path,
+    query: &str,
+    budget: usize,
+    json: bool,
+    sync: bool,
+    embedding: Option<&EmbeddingConfig>,
+) -> Result<(), String> {
     let mut store = IndexStore::load(index_path)?;
     let sync_stats = if sync {
         let roots: Vec<PathBuf> = store.roots.iter().map(PathBuf::from).collect();
@@ -282,7 +307,10 @@ pub fn run_search_index(
     let engine = store.build_engine();
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let query_started = Instant::now();
-    let output = search(&engine, query, budget);
+    let mut output = search(&engine, query, budget);
+    if let Some(config) = embedding {
+        apply_embedding_fallback(&engine, &mut output, config)?;
+    }
     let query_ms = query_started.elapsed().as_secs_f64() * 1000.0;
     if json {
         let mut wrapped = serde_json::json!({

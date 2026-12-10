@@ -82,18 +82,26 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+pub fn wal_path_for(index_path: &Path) -> PathBuf {
+    let mut path = index_path.as_os_str().to_os_string();
+    path.push(".wal");
+    PathBuf::from(path)
+}
+
 impl IndexStore {
     pub fn load_or_new(path: &Path) -> Result<Self, String> {
         if path.exists() {
             Self::load(path)
         } else {
-            Ok(Self::default())
+            let mut store = Self::default();
+            store.replay_wal(path)?;
+            Ok(store)
         }
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let store: Self = serde_json::from_slice(&bytes)
+        let mut store: Self = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         if store.format_version != INDEX_FORMAT_VERSION {
             return Err(format!(
@@ -102,7 +110,58 @@ impl IndexStore {
                 store.format_version
             ));
         }
+        store.replay_wal(path)?;
         Ok(store)
+    }
+
+    fn replay_wal(&mut self, index_path: &Path) -> Result<(), String> {
+        let wal_path = wal_path_for(index_path);
+        let bytes = match fs::read(&wal_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{}: {error}", wal_path.display())),
+        };
+        let mut offset = 0usize;
+        for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            offset += line.len() + 1;
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<RecordInput>(line) {
+                Ok(record) => self.records.push(record),
+                Err(_) if offset >= bytes.len() => {
+                    break;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "{}: invalid WAL JSON on line {}: {error}",
+                        wal_path.display(),
+                        index + 1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn append_wal(index_path: &Path, record: &RecordInput) -> Result<(), String> {
+        if let Some(parent) = index_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let wal_path = wal_path_for(index_path);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)
+            .map_err(|error| format!("{}: {error}", wal_path.display()))?;
+        let mut line = serde_json::to_string(record).map_err(|error| error.to_string())?;
+        line.push('\n');
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_data())
+            .map_err(|error| format!("{}: {error}", wal_path.display()))
     }
 
     /// Write through a temporary sibling and `rename` over the target, so an
@@ -129,7 +188,12 @@ impl IndexStore {
             let _ = fs::remove_file(&temporary);
             return Err(format!("{}: {error}", path.display()));
         }
-        Ok(())
+        let wal_path = wal_path_for(path);
+        match fs::remove_file(&wal_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("{}: {error}", wal_path.display())),
+        }
     }
 
     /// Walk `paths` and bring the manifest and record list up to date, touching
@@ -629,6 +693,104 @@ mod tests {
         .expect("write index");
         let error = IndexStore::load(&index_path).expect_err("version mismatch must fail");
         assert!(error.contains("unsupported index format version"));
+    }
+
+    #[test]
+    fn wal_append_replays_and_compacts_on_save() {
+        let dir = TempDir::new("wal-roundtrip");
+        let index_path = dir.path().join("index.spanmdl");
+        let wal_path = wal_path_for(&index_path);
+        assert_eq!(
+            wal_path,
+            dir.path().join("index.spanmdl.wal"),
+            "WAL path must append .wal to the index path"
+        );
+
+        let mut store = IndexStore::default();
+        store.records.push(RecordInput {
+            id: "base".into(),
+            source: "test".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "base snapshot record".into(),
+        });
+        store.save(&index_path).expect("save base snapshot");
+        assert!(!wal_path.exists());
+
+        IndexStore::append_wal(
+            &index_path,
+            &RecordInput {
+                id: "wal-1".into(),
+                source: "memory".into(),
+                timestamp_epoch: Some(42),
+                timestamp_label: Some("t42".into()),
+                session_id: Some("session".into()),
+                text: "instant wal record".into(),
+            },
+        )
+        .expect("append wal");
+        assert!(wal_path.exists());
+        assert!(
+            !fs::read_to_string(&index_path)
+                .expect("read snapshot")
+                .contains("instant wal record"),
+            "append_wal rewrote the full snapshot"
+        );
+
+        let replayed = IndexStore::load(&index_path).expect("load with wal");
+        assert_eq!(replayed.records.len(), 2);
+        assert_eq!(replayed.records[1].id, "wal-1");
+        assert_eq!(replayed.records[1].text, "instant wal record");
+
+        replayed.save(&index_path).expect("compacting save");
+        assert!(!wal_path.exists(), "compacting save did not remove the WAL");
+        let compacted = IndexStore::load(&index_path).expect("load compacted");
+        assert_eq!(compacted.records.len(), 2);
+        assert_eq!(compacted.records[1].id, "wal-1");
+    }
+
+    #[test]
+    fn wal_replay_skips_a_trailing_partial_line() {
+        let dir = TempDir::new("wal-partial");
+        let index_path = dir.path().join("index.spanmdl");
+        IndexStore::default().save(&index_path).expect("save empty");
+        let record = RecordInput {
+            id: "wal-1".into(),
+            source: "memory".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "complete wal record".into(),
+        };
+        let mut line = serde_json::to_string(&record).expect("serialize record");
+        line.push('\n');
+        line.push_str("{\"id\":\"partial\"");
+        fs::write(wal_path_for(&index_path), line).expect("write wal");
+
+        let loaded = IndexStore::load(&index_path).expect("load with partial wal");
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].text, "complete wal record");
+    }
+
+    #[test]
+    fn wal_only_store_loads_through_load_or_new() {
+        let dir = TempDir::new("wal-only");
+        let index_path = dir.path().join("index.spanmdl");
+        let record = RecordInput {
+            id: "wal-only".into(),
+            source: "memory".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "wal-only record".into(),
+        };
+        IndexStore::append_wal(&index_path, &record).expect("append wal");
+        assert!(!index_path.exists());
+
+        let loaded = IndexStore::load_or_new(&index_path).expect("load wal-only store");
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, "wal-only");
     }
 
     #[test]

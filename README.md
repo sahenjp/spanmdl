@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-`spanmdl` is a single-binary Rust search and memory engine. It depends only on `serde` and `serde_json`. The design excludes:
+`spanmdl` is a single-binary Rust search and memory engine. It depends only on `serde` and `serde_json`. The default retrieval path is deterministic, zero-LLM, and zero-embedding. It excludes:
 
 - fixed-size chunking
 - word tokenizers or dictionaries
@@ -22,7 +22,8 @@ Retrieval uses online character-level information theory. An order-3 UTF-8 chara
 - `src/span.rs`: chunkless dynamic verbatim span extraction. Returned spans are byte-exact slices of the original input.
 - `src/fork.rs`: zero-regex Prefix-Fork `[State Diff]` detection for state-changing updates inside ordered append-only streams.
 - `src/abstain.rs`: calibrated abstention gate. Queries with insufficient evidence return an explicit `missing_spans` signal instead of forced retrieval.
-- `src/store.rs`: persistent `.spanmdl` disk index. A `(size, mtime seconds, mtime nanoseconds, FNV-1a content hash)` manifest makes refreshes incremental. Saves use a temporary sibling plus `rename`, so an interrupted write does not corrupt the previous index.
+- `src/store.rs`: persistent `.spanmdl` disk index. A `(size, mtime seconds, mtime nanoseconds, FNV-1a content hash)` manifest makes refreshes incremental. Incremental appends use an append-only `<index>.wal` JSONL write-ahead log, while full saves use a temporary sibling plus `rename` and compact the WAL away.
+- `src/embed.rs`: optional plaintext HTTP client for a local OpenAI-compatible `/v1/embeddings` server. It is disabled unless `--embed-url` is passed, and it runs only after the pure MDL path abstains.
 
 ## Quickstart
 
@@ -48,13 +49,22 @@ target/release/spanmdl search --index corpus.spanmdl --query "<query>" --sync
 
 The persistent-index interface is `spanmdl index`, `spanmdl search --index --sync`, and `spanmdl mcp --index`. `spanmdl index` reports `added`, `updated`, `removed`, `unchanged`, `records`, and the index file size. A second run over an untouched tree reports `unchanged` for every file and re-reads nothing.
 
+Embedding fallback is off by default. To enable it only for abstaining zero-overlap queries, start a local OpenAI-compatible embedding server and pass its URL explicitly:
+
+```
+target/release/spanmdl search <path>... --query "<query>" --budget 500 \
+  --embed-url http://127.0.0.1:8080/v1/embeddings --embed-model <model>
+```
+
+The fallback embeds the query and candidate records over plaintext local HTTP, ranks them by cosine similarity, and inserts up to three verbatim `[Semantic Fallback]` spans only within the remaining token budget. Because record text is sent to the selected server, use a trusted local server.
+
 Run the stdio JSON-RPC 2.0 MCP server:
 
 ```
 target/release/spanmdl mcp --index corpus.spanmdl
 ```
 
-The MCP server exposes `spanmdl_index_path`, `spanmdl_append`, `spanmdl_search`, and `spanmdl_status`. With `--index`, it loads the file on startup and writes it back atomically after every successful indexing or append operation.
+The MCP server exposes `spanmdl_index_path`, `spanmdl_append`, `spanmdl_search`, and `spanmdl_status`. With `--index`, it loads the snapshot and `<index>.wal` on startup. Successful indexing compacts the snapshot atomically, while `spanmdl_append` persists one JSONL record to the WAL immediately instead of rewriting the full snapshot.
 
 Export LoCoMo rows and run the benchmark suite:
 
@@ -98,9 +108,7 @@ A reader-model pilot used `Qwen3-4B-Q4_K_M` with thinking enabled, a stratified 
 
 ## Known limitations
 
-- The runtime index is in memory. A `.spanmdl` file is a single-writer snapshot of records and file metadata, not a multi-writer database or a memory-mapped model.
-- Pure zero-overlap synonyms without corpus co-occurrence require embeddings. This engine deliberately does not use embeddings.
+- The runtime index is in memory. A `.spanmdl` file plus its append-only `<index>.wal` is a single-writer persistence format, not a multi-writer database or a memory-mapped model. The WAL is replayed on load and compacted away by the next full save.
+- Pure zero-overlap synonyms without corpus co-occurrence still abstain in the default retrieval path. The optional `--embed-url` fallback can recover them only when explicitly enabled, and its quality depends on the user-selected local embedding model.
 - Token budgets use a conservative built-in token estimator rather than an exact model BPE tokenizer.
 - Compact group headers can be terse at tight budgets. Full metadata remains available in JSON output.
-- `[State Diff]` can fire on divergent static code lines.
-- Abstaining queries still include fallback spans before `[Verdict]`.

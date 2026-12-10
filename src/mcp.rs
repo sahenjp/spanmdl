@@ -80,9 +80,9 @@ fn paths_from_arguments(arguments: &Value) -> Vec<PathBuf> {
 }
 
 /// JSON-RPC 2.0 server state. The store is authoritative: it is loaded from the
-/// optional `--index` file on startup, kept in step with every successful
-/// `spanmdl_index_path`/`spanmdl_append`, and written back atomically so a
-/// restart resumes exactly where the previous process stopped.
+/// optional `--index` file and its WAL on startup, kept in step with every
+/// successful `spanmdl_index_path`/`spanmdl_append`, compacted atomically after
+/// indexing, and appended to the WAL after incremental memory writes.
 pub struct McpServer {
     engine: SpanEngine,
     store: IndexStore,
@@ -92,8 +92,8 @@ pub struct McpServer {
 impl McpServer {
     pub fn new(index_path: Option<PathBuf>) -> Result<Self, String> {
         let store = match index_path.as_deref() {
-            Some(path) if path.exists() => IndexStore::load(path)?,
-            _ => IndexStore::default(),
+            Some(path) => IndexStore::load_or_new(path)?,
+            None => IndexStore::default(),
         };
         let engine = store.build_engine();
         Ok(Self {
@@ -199,11 +199,13 @@ impl McpServer {
                         .map(str::to_owned),
                     text: text.to_owned(),
                 };
+                if let Some(path) = self.index_path.as_deref() {
+                    if let Err(message) = IndexStore::append_wal(path, &record) {
+                        return error(id, -32000, message);
+                    }
+                }
                 self.store.records.push(record.clone());
                 self.engine.append_record(record);
-                if let Err(message) = self.persist() {
-                    return error(id, -32000, message);
-                }
                 tool_text(
                     id,
                     json!({
@@ -541,7 +543,14 @@ mod tests {
             assert_eq!(payload["persisted"], json!(true));
             assert_eq!(payload["records"], json!(1));
         }
-        assert!(index_path.exists(), "index file was not written");
+        assert!(
+            crate::store::wal_path_for(&index_path).exists(),
+            "append was not persisted through the WAL"
+        );
+        assert!(
+            !index_path.exists(),
+            "append rewrote the full index snapshot instead of using the WAL"
+        );
 
         let mut server = McpServer::new(Some(index_path.clone())).expect("second instance");
         assert_eq!(server.record_count(), 1);

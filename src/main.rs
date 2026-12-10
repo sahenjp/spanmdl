@@ -1,5 +1,6 @@
 use spanmdl::bench::{export_locomo, run_bench};
-use spanmdl::cli::{run_index, run_search, run_search_index};
+use spanmdl::cli::{run_index, run_search_index_with_embedding, run_search_with_embedding};
+use spanmdl::embed::EmbeddingConfig;
 use spanmdl::mcp::run_mcp;
 use std::path::PathBuf;
 
@@ -7,9 +8,9 @@ fn usage() {
     eprintln!(
         "spanmdl\n\
          USAGE:\n\
-           spanmdl search <path>... --query <text> [--budget N] [--json]\n\
+           spanmdl search <path>... --query <text> [--budget N] [--embed-url URL] [--embed-model NAME] [--json]\n\
            spanmdl index <path>... --out <file.spanmdl> [--json]\n\
-           spanmdl search --index <file.spanmdl> --query <text> [--sync] [--budget N] [--json]\n\
+           spanmdl search --index <file.spanmdl> --query <text> [--sync] [--budget N] [--embed-url URL] [--embed-model NAME] [--json]\n\
            spanmdl mcp [--index <file.spanmdl>]\n\
            spanmdl bench [--code-dir DIR] [--data-dir DIR] [--medium-limit N] [--compare-bm25]\n\
            spanmdl export-locomo --data <locomo10.json> --budget N --out <path.jsonl> [--limit K]"
@@ -30,6 +31,8 @@ fn main() {
             let mut json = false;
             let mut sync = false;
             let mut index_path: Option<PathBuf> = None;
+            let mut embed_url: Option<String> = None;
+            let mut embed_model: Option<String> = None;
             let mut index = 1usize;
             while index < args.len() {
                 match args[index].as_str() {
@@ -48,6 +51,14 @@ fn main() {
                         index += 1;
                         index_path = args.get(index).map(PathBuf::from);
                     }
+                    "--embed-url" => {
+                        index += 1;
+                        embed_url = args.get(index).cloned();
+                    }
+                    "--embed-model" => {
+                        index += 1;
+                        embed_model = args.get(index).cloned();
+                    }
                     "--sync" => sync = true,
                     "--json" => json = true,
                     flag if flag.starts_with("--") => {
@@ -61,6 +72,13 @@ fn main() {
                 usage();
                 std::process::exit(2);
             };
+            if embed_model.is_some() && embed_url.is_none() {
+                return_error("--embed-model requires --embed-url".into());
+            }
+            let embedding = embed_url.map(|url| EmbeddingConfig {
+                url,
+                model: embed_model,
+            });
             match index_path {
                 Some(index_path) => {
                     if !paths.is_empty() {
@@ -68,7 +86,14 @@ fn main() {
                             "search accepts either <path>... or --index <file.spanmdl>".into(),
                         );
                     }
-                    run_search_index(&index_path, &query, budget, json, sync)
+                    run_search_index_with_embedding(
+                        &index_path,
+                        &query,
+                        budget,
+                        json,
+                        sync,
+                        embedding.as_ref(),
+                    )
                 }
                 None => {
                     if paths.is_empty() {
@@ -78,7 +103,7 @@ fn main() {
                     if sync {
                         return_error("--sync requires --index <file.spanmdl>".into());
                     }
-                    run_search(&paths, &query, budget, json)
+                    run_search_with_embedding(&paths, &query, budget, json, embedding.as_ref())
                 }
             }
         }
