@@ -250,6 +250,8 @@ fn snap_window_boundaries(
             start = run_end;
         } else if estimate_tokens(&text[run_start..end]) <= token_budget {
             start = run_start;
+        } else if start < focus_start {
+            start = focus_start;
         }
     }
     if let Some((run_start, run_end)) = atom_range_containing_cut(text, end) {
@@ -257,9 +259,61 @@ fn snap_window_boundaries(
             end = run_end;
         } else if run_start >= focus_end && run_start > start {
             end = run_start;
+        } else if end > focus_end {
+            end = focus_end;
         }
     }
     (start, end)
+}
+
+fn trim_centered_window_to_budget(
+    text: &str,
+    mut best_start: usize,
+    mut best_end: usize,
+    focus_start: usize,
+    focus_end: usize,
+    token_budget: usize,
+) -> (usize, usize) {
+    best_start = char_floor(text, best_start);
+    best_end = char_ceil(text, best_end);
+    if best_start >= best_end {
+        return (best_start, best_start);
+    }
+    let focus_start = focus_start.clamp(best_start, best_end);
+    let focus_end = focus_end.clamp(focus_start, best_end);
+    while best_end > best_start && estimate_tokens(&text[best_start..best_end]) > token_budget {
+        if best_end <= best_start + 1 {
+            return (best_start, best_start);
+        }
+        let excess = estimate_tokens(&text[best_start..best_end]) - token_budget;
+        let trim = (excess * 2).max(1);
+        let left_slack = focus_start.saturating_sub(best_start);
+        let right_slack = best_end.saturating_sub(focus_end);
+        if left_slack == 0 && right_slack == 0 {
+            let center = (focus_start + focus_end) / 2;
+            let left_width = center.saturating_sub(best_start);
+            let right_width = best_end.saturating_sub(center);
+            if left_width >= right_width {
+                best_start = char_ceil(text, best_start.saturating_add(trim).min(best_end - 1));
+            } else {
+                best_end = char_floor(text, best_end.saturating_sub(trim).max(best_start + 1));
+            }
+        } else if left_slack >= right_slack {
+            let amount = trim.min(left_slack).max(1);
+            best_start = char_ceil(text, (best_start + amount).min(focus_start));
+        } else {
+            let amount = trim.min(right_slack).max(1);
+            best_end = char_floor(text, best_end.saturating_sub(amount).max(focus_end));
+        }
+        if best_start >= best_end {
+            return (best_start, best_start);
+        }
+    }
+    if estimate_tokens(&text[best_start..best_end]) > token_budget {
+        (best_start, best_start)
+    } else {
+        (best_start, best_end)
+    }
 }
 
 fn bounded_sentence_window(
@@ -320,7 +374,7 @@ fn bounded_sentence_window(
     let mut best_end = edges[right];
     if best_start >= best_end || estimate_tokens(&text[best_start..best_end]) > token_budget {
         let match_width = focus_end.saturating_sub(focus_start).max(1);
-        let width_bytes = token_budget.saturating_mul(2).max(match_width + 2);
+        let width_bytes = token_budget.saturating_mul(4).max(match_width + 2);
         let center = (focus_start + focus_end) / 2;
         let mut raw_start = center.saturating_sub(width_bytes / 2);
         let mut raw_end = (raw_start + width_bytes).min(text.len());
@@ -340,25 +394,7 @@ fn bounded_sentence_window(
             best_start = focus_start;
             best_end = focus_end;
         }
-        while best_end > best_start + 1
-            && estimate_tokens(&text[best_start..best_end]) > token_budget
-        {
-            let excess = estimate_tokens(&text[best_start..best_end]) - token_budget;
-            let trim = (excess * 2).max(1);
-            let left_slack = focus_start.saturating_sub(best_start);
-            let right_slack = best_end.saturating_sub(focus_end);
-            if left_slack == 0 && right_slack == 0 {
-                break;
-            }
-            if left_slack >= right_slack {
-                let amount = trim.min(left_slack).max(1);
-                best_start = char_ceil(text, (best_start + amount).min(focus_start));
-            } else {
-                let amount = trim.min(right_slack).max(1);
-                best_end = char_floor(text, best_end.saturating_sub(amount).max(focus_end));
-            }
-        }
-        let snapped = snap_window_boundaries(
+        let fitted = trim_centered_window_to_budget(
             text,
             best_start,
             best_end,
@@ -366,8 +402,28 @@ fn bounded_sentence_window(
             focus_end,
             token_budget,
         );
+        let snapped = snap_window_boundaries(
+            text,
+            fitted.0,
+            fitted.1,
+            focus_start,
+            focus_end,
+            token_budget,
+        );
         best_start = snapped.0;
         best_end = snapped.1;
+        if best_start < best_end && estimate_tokens(&text[best_start..best_end]) > token_budget {
+            let refitted = trim_centered_window_to_budget(
+                text,
+                best_start,
+                best_end,
+                focus_start,
+                focus_end,
+                token_budget,
+            );
+            best_start = refitted.0;
+            best_end = refitted.1;
+        }
     }
     (best_start, best_end.max(best_start))
 }
@@ -530,7 +586,7 @@ fn digit_runs(text: &str) -> Vec<&str> {
 /// same string the render groups on), falling back to `session_id`. Long
 /// segments collapse to their leading alphanumeric run or, when that still
 /// costs too many tokens, to run initials.
-fn compact_group_tag(source: &str, session_id: Option<&str>) -> String {
+pub(crate) fn compact_group_tag(source: &str, session_id: Option<&str>) -> String {
     let raw = match last_path_segment(source) {
         segment if !segment.is_empty() => segment,
         _ => session_id.map(str::trim).unwrap_or_default(),
@@ -801,8 +857,31 @@ pub fn extract_spans(
         return Vec::new();
     }
 
-    let compact_body = if budget_tokens <= 800 { 10 } else { 96 };
-    let expanded_body = if budget_tokens <= 800 { 40 } else { 256 };
+    let unique_sources = unique
+        .iter()
+        .filter_map(|anchor| engine.record(anchor.record_index))
+        .map(|record| record.source.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let multi_file_tight = budget_tokens <= 800 && unique_sources >= 4;
+    let compact_body = if budget_tokens <= 800 {
+        if multi_file_tight {
+            (budget_tokens / 10).clamp(24, 55)
+        } else {
+            10
+        }
+    } else {
+        96
+    };
+    let expanded_body = if budget_tokens <= 800 {
+        if multi_file_tight {
+            55
+        } else {
+            40
+        }
+    } else {
+        256
+    };
     let many_anchors = unique.len() >= 12;
     let body_for_anchor = |anchor: &SpanAnchor| -> usize {
         let nonascii_copy = engine
@@ -821,6 +900,8 @@ pub fn extract_spans(
         let long_record = record_len > 512;
         if budget_tokens <= 800 && nonascii_copy {
             24
+        } else if multi_file_tight {
+            compact_body
         } else if long_dialogue_turn {
             8
         } else if budget_tokens <= 800 && long_record {
@@ -1197,5 +1278,118 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert!(engine.records[0].text.contains(&spans[0].text));
         assert!(estimate_tokens(&spans[0].text) <= 120);
+    }
+
+    #[test]
+    fn single_long_sentence_is_strictly_trimmed_to_tight_budget() {
+        let before = (0..40)
+            .map(|index| format!("filler{index:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let after = (40..80)
+            .map(|index| format!("filler{index:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = format!("{before} qxneedle {after}");
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "long-sentence".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: text.clone(),
+        });
+        let pos = engine.records[0].normalized.find("qxneedle").unwrap();
+        let span = extract_one(
+            &engine,
+            SpanAnchor {
+                record_index: 0,
+                normalized_start: pos,
+                normalized_end: pos + "qxneedle".len(),
+                score: 1.0,
+                bridge: false,
+                adds_query_bytes: true,
+            },
+            10,
+        )
+        .expect("long sentence should still yield a tight focus span");
+        assert!(
+            estimate_tokens(&span.text) <= 10,
+            "span exceeded budget: tokens={} text={:?}",
+            estimate_tokens(&span.text),
+            span.text
+        );
+        assert!(text.contains(&span.text), "span was not verbatim");
+        assert!(
+            span.text.contains("qxneedle"),
+            "span lost its match focus: {:?}",
+            span.text
+        );
+        assert!(
+            span.byte_start == 0
+                || text[..span.byte_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace),
+            "span starts inside a word at {}: {:?}",
+            span.byte_start,
+            span.text
+        );
+        assert!(
+            span.byte_end == text.len()
+                || text[span.byte_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace),
+            "span ends inside a word at {}: {:?}",
+            span.byte_end,
+            span.text
+        );
+    }
+
+    #[test]
+    fn multi_file_tight_budget_keeps_file_spans_crisp() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        for file in 0..5usize {
+            let padding = (0..90)
+                .map(|index| format!("plain{index:02}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = format!("{padding} needlefile{file} {padding}");
+            engine.append_record(RecordInput {
+                id: format!("file{file}"),
+                source: format!("src/file{file}.rs"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text,
+            });
+            let normalized = format!("needlefile{file}");
+            let pos = engine.records[file].normalized.find(&normalized).unwrap();
+            anchors.push(SpanAnchor {
+                record_index: file,
+                normalized_start: pos,
+                normalized_end: pos + normalized.len(),
+                score: 10.0 - file as f64,
+                bridge: false,
+                adds_query_bytes: true,
+            });
+        }
+        let spans = extract_spans(&engine, &anchors, 500);
+        assert!(
+            spans.len() >= 4,
+            "multi-file query did not inspect enough distinct files: {spans:?}"
+        );
+        for span in &spans {
+            assert!(
+                estimate_tokens(&span.text) <= 55,
+                "multi-file span exceeded crisp cap: tokens={} text={:?}",
+                estimate_tokens(&span.text),
+                span.text
+            );
+            assert!(engine.records[span.record_index].text.contains(&span.text));
+        }
     }
 }

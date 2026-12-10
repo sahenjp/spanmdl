@@ -273,7 +273,8 @@ impl ContextModel {
 #[derive(Clone, Copy, Debug, Default)]
 struct SeedHead {
     head: u32,
-    count: u32,
+    document_count: u32,
+    last_record: u32,
 }
 
 #[derive(Debug, Default)]
@@ -294,8 +295,15 @@ impl SeedIndex {
         self.heads.len()
     }
 
+    pub fn document_frequency(&self, key: u64) -> usize {
+        self.heads
+            .get(&key)
+            .map(|head| head.document_count as usize)
+            .unwrap_or(0)
+    }
+
     pub fn estimated_bytes(&self) -> usize {
-        self.keys.len() * (8 + 4 + 4 + 4) + self.heads.len() * 24
+        self.keys.len() * (8 + 4 + 4 + 4) + self.heads.len() * 32
     }
 
     fn insert(&mut self, key: u64, record: u32, position: u32) {
@@ -304,13 +312,16 @@ impl SeedIndex {
         self.keys.push(key);
         self.records.push(record);
         self.positions.push(position);
+        let first_insert = old.document_count == 0;
         self.next
-            .push(if old.count == 0 { u32::MAX } else { old.head });
+            .push(if first_insert { u32::MAX } else { old.head });
+        let new_document = first_insert || old.last_record != record;
         self.heads.insert(
             key,
             SeedHead {
                 head: index,
-                count: old.count.saturating_add(1),
+                document_count: old.document_count.saturating_add(u32::from(new_document)),
+                last_record: record,
             },
         );
     }
@@ -319,15 +330,57 @@ impl SeedIndex {
         let Some(head) = self.heads.get(&key).copied() else {
             return (Vec::new(), 0);
         };
-        let mut hits = Vec::new();
+        let per_record_limit = (limit / 32).clamp(4, 16);
+        let scan_limit = limit.saturating_mul(4).max(limit);
+        let mut grouped: FastMap<u32, Vec<u32>> = FastMap::default();
+        let mut record_order = Vec::new();
+        let mut scanned = 0usize;
         let mut cursor = head.head;
-        while cursor != u32::MAX && hits.len() < limit {
+        while cursor != u32::MAX && scanned < scan_limit {
             let index = cursor as usize;
-            hits.push((self.records[index] as usize, self.positions[index] as usize));
+            scanned += 1;
+            let record = self.records[index];
+            let positions = grouped.entry(record).or_insert_with(|| {
+                record_order.push(record);
+                Vec::new()
+            });
+            positions.push(self.positions[index]);
             cursor = self.next[index];
         }
+        for positions in grouped.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+            if positions.len() > per_record_limit {
+                let last = positions.len() - 1;
+                let stride_last = per_record_limit - 1;
+                *positions = (0..per_record_limit)
+                    .map(|slot| positions[slot * last / stride_last])
+                    .collect();
+            }
+        }
+        if record_order.len() > limit && limit > 1 {
+            let last = record_order.len() - 1;
+            let stride_last = limit - 1;
+            record_order = (0..limit)
+                .map(|slot| record_order[slot * last / stride_last])
+                .collect();
+        }
+        let mut hits = Vec::new();
+        'slots: for slot in 0..per_record_limit {
+            for record in &record_order {
+                if let Some(&position) = grouped
+                    .get(record)
+                    .and_then(|positions| positions.get(slot))
+                {
+                    hits.push((*record as usize, position as usize));
+                    if hits.len() >= limit {
+                        break 'slots;
+                    }
+                }
+            }
+        }
         hits.sort_unstable();
-        (hits, head.count as usize)
+        (hits, head.document_count as usize)
     }
 }
 
@@ -1016,6 +1069,10 @@ impl SpanEngine {
         self.records.get(index)
     }
 
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
     pub fn memory_estimate_bytes(&self) -> usize {
         let record_bytes: usize = self
             .records
@@ -1148,6 +1205,70 @@ mod tests {
         assert!(
             motifs.iter().any(|motif| motif.text == "zzzzqqqq"),
             "highest-surprisal motif lost under cap: {motifs:?}"
+        );
+    }
+
+    #[test]
+    fn seed_lookup_spreads_crowded_postings_across_positions_and_records() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "early".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "zxspread early needle".into(),
+        });
+        engine.append_record(RecordInput {
+            id: "crowded".into(),
+            source: "s".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "zxspread ".repeat(220),
+        });
+        let key = seed_key(3, &['z', 'x', 's']);
+        let (hits, df) = engine.seeds.lookup(key, 256);
+        assert_eq!(df, 2, "repeated postings in one record inflated df");
+        assert!(
+            hits.iter().any(|(record, _)| *record == 0),
+            "crowded newest record displaced the older record: {hits:?}"
+        );
+        let crowded_positions: Vec<_> = hits
+            .iter()
+            .filter(|(record, _)| *record == 1)
+            .map(|(_, position)| *position)
+            .collect();
+        assert!(
+            crowded_positions.iter().any(|position| *position < 100),
+            "positions were not spread across the crowded record: {crowded_positions:?}"
+        );
+    }
+
+    #[test]
+    fn seed_lookup_spreads_records_across_a_wide_corpus() {
+        let mut engine = SpanEngine::new();
+        for index in 0..300usize {
+            engine.append_record(RecordInput {
+                id: format!("sparse{index}"),
+                source: "s".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: format!("zxspread sparse {index}"),
+            });
+        }
+        let key = seed_key(3, &['z', 'x', 's']);
+        let (hits, df) = engine.seeds.lookup(key, 256);
+        assert_eq!(df, 300);
+        assert_eq!(hits.len(), 256);
+        assert!(
+            hits.iter().any(|(record, _)| *record == 0),
+            "record sampling lost the oldest sparse record: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|(record, _)| *record == 299),
+            "record sampling lost the newest sparse record: {hits:?}"
         );
     }
 

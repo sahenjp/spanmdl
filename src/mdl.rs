@@ -5,8 +5,9 @@ use crate::model::{
     TIMESTAMP_POSITION_FLAG,
 };
 use crate::span::{
-    compact_header_enabled, extract_spans, matched_local_window_text, near_duplicate_window_texts,
-    render_group_header, sort_spans_for_render, ExtractedSpan, SpanAnchor,
+    compact_group_tag, compact_header_enabled, extract_spans, matched_local_window_text,
+    near_duplicate_window_texts, render_group_header, sort_spans_for_render, ExtractedSpan,
+    SpanAnchor,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -14,8 +15,31 @@ use std::rc::Rc;
 
 const ALPHA: f64 = 0.18;
 const MAX_QUERY_SEEDS: usize = 24;
-const POSTING_LIMIT: usize = 256;
+const MIN_POSTING_LIMIT: usize = 256;
+const MAX_POSTING_LIMIT: usize = 2048;
+const LARGE_CORPUS_RECORDS: usize = 1500;
+const RARITY_CORPUS_FLOOR: usize = 48;
 const LOCAL_WINDOW_BYTES: usize = 2048;
+
+fn posting_limit(engine: &SpanEngine) -> usize {
+    (engine.record_count() / 2).clamp(MIN_POSTING_LIMIT, MAX_POSTING_LIMIT)
+}
+
+fn candidate_limit(engine: &SpanEngine) -> usize {
+    if engine.record_count() >= LARGE_CORPUS_RECORDS {
+        512
+    } else {
+        256
+    }
+}
+
+fn rarity_copy_cost(df: usize, record_count: usize) -> f64 {
+    if record_count < RARITY_CORPUS_FLOOR {
+        return (1.0 + df as f64).log2();
+    }
+    let df_rate = df as f64 / record_count.max(1) as f64;
+    (1.0 + 48.0 * df_rate).log2()
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct QueryAnalysis {
@@ -409,8 +433,26 @@ fn clip_to_uncovered(
 fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> Vec<Candidate> {
     type SeedHit = (usize, usize, usize, usize, usize, bool);
     let mut hits_by_record: FastMap<usize, Vec<SeedHit>> = FastMap::default();
-    for seed in select_query_seeds(analysis) {
-        let (hits, df) = engine.seeds.lookup(seed.key, POSTING_LIMIT);
+    let seeds = select_query_seeds(analysis);
+    let record_count = engine.record_count().max(1);
+    let limit = posting_limit(engine);
+    let seed_dfs: Vec<usize> = seeds
+        .iter()
+        .map(|seed| engine.seeds.document_frequency(seed.key))
+        .collect();
+    let has_rare_seed = record_count >= LARGE_CORPUS_RECORDS
+        && seed_dfs
+            .iter()
+            .any(|&df| df > 0 && (df as f64) / (record_count as f64) <= 0.35);
+    for (seed, df) in seeds.into_iter().zip(seed_dfs) {
+        if df == 0 {
+            continue;
+        }
+        let df_rate = (df as f64) / (record_count as f64);
+        if has_rare_seed && df_rate > 0.35 {
+            continue;
+        }
+        let (hits, df) = engine.seeds.lookup(seed.key, limit);
         let seed_length = seed.end - seed.start;
         for (record_index, raw_position) in hits {
             let timestamp = (raw_position as u32 & TIMESTAMP_POSITION_FLAG) != 0;
@@ -432,14 +474,20 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
             continue;
         };
         let mut matches = Vec::new();
-        let mut seen_diagonals = HashSet::new();
-        for (query_start, query_end, record_position, df, seed_length, timestamp) in hits {
-            // All seed hits on one query/record diagonal extend to the same
-            // maximal copy. Extend that copy once rather than once per seed.
-            if !seen_diagonals.insert((record_position as isize - query_start as isize, timestamp))
-            {
-                continue;
+        let mut best_by_diagonal: FastMap<(isize, bool), SeedHit> = FastMap::default();
+        for hit in hits {
+            let (query_start, _, record_position, df, _, timestamp) = hit;
+            let diagonal = (record_position as isize - query_start as isize, timestamp);
+            let replace = best_by_diagonal.get(&diagonal).is_none_or(|existing| {
+                df < existing.3 || (df == existing.3 && query_start < existing.0)
+            });
+            if replace {
+                best_by_diagonal.insert(diagonal, hit);
             }
+        }
+        let mut diagonal_hits: Vec<_> = best_by_diagonal.into_values().collect();
+        diagonal_hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.5.cmp(&b.5)));
+        for (query_start, query_end, record_position, df, seed_length, timestamp) in diagonal_hits {
             let match_text = if timestamp {
                 record.normalized_timestamp.as_deref()
             } else {
@@ -459,12 +507,17 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
                 let window_len = match_text.len().clamp(2, LOCAL_WINDOW_BYTES);
                 let byte_length = (qe - qs).max(1) as f64;
                 // A compressed copy must pay for both its displacement in the
-                // local window and the popularity of the seed that found it.
-                // The window term is scaled because a copy token also carries
-                // length/flag bits; this makes an isolated three-byte ASCII
-                // coincidence approximately bit-neutral while preserving the
-                // large positive gain of contiguous symbols and CJK phrases.
-                let copy_total = 1.35 * (window_len as f64).log2() + (1.0 + df as f64).log2();
+                // local window and the corpus-relative rarity of the seed that
+                // found it. The rarity denominator keeps the cost invariant
+                // when the same proportional corpus grows from tens to
+                // thousands of records. Very small corpora keep the prior raw
+                // document-frequency cost before relative frequencies become
+                // meaningful, while the scaled window term keeps an
+                // isolated three-byte ASCII coincidence approximately
+                // bit-neutral and preserves the large positive gain of
+                // contiguous symbols and CJK phrases.
+                let copy_total =
+                    1.35 * (window_len as f64).log2() + rarity_copy_cost(df, record_count);
                 let copy_cost_per_byte = copy_total / byte_length;
                 let weight = analysis.bits(qs, qe) - copy_total;
                 if weight <= 0.0 {
@@ -491,11 +544,11 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
         for item in matches {
             if let Some(last) = grouped.last_mut() {
                 if last.query_start == item.query_start && last.query_end == item.query_end {
-                    if item.weight > last.weight
-                        || (item.weight == last.weight
-                            && item.copy_cost_per_byte < last.copy_cost_per_byte)
-                    {
-                        *last = item;
+                    if item.weight > last.weight {
+                        last.weight = item.weight;
+                    }
+                    if item.copy_cost_per_byte < last.copy_cost_per_byte {
+                        last.copy_cost_per_byte = item.copy_cost_per_byte;
                     }
                     continue;
                 }
@@ -638,7 +691,7 @@ fn apply_associative_pulses(
             .total_cmp(&score_a)
             .then(a.record_index.cmp(&b.record_index))
     });
-    candidates.truncate(256);
+    candidates.truncate(candidate_limit(engine));
     candidates
 }
 
@@ -1011,6 +1064,7 @@ pub(crate) fn select_anchors(
             }
         }
     }
+    let mut window_cache = WindowCache::default();
     while anchors.len() < max_anchors {
         let mut best: Option<(usize, f64)> = None;
         for (index, candidate) in candidates.iter().enumerate() {
@@ -1022,7 +1076,9 @@ pub(crate) fn select_anchors(
                 + neighborhood_gain[index]
                 + candidate.associative_gain
                 + candidate.pair_gain;
-            if exact_duplicate_selected(engine, &anchors, candidate.record_index) {
+            if exact_duplicate_selected(engine, &anchors, candidate.record_index)
+                || near_duplicate_selected(engine, candidate, &anchors, &covered, &mut window_cache)
+            {
                 gain = 0.0;
             }
             let replace = best.is_none_or(|(best_index, best_gain)| {
@@ -1052,7 +1108,6 @@ pub(crate) fn select_anchors(
         });
     }
 
-    let mut window_cache = WindowCache::default();
     let primary_gain_floor = anchors
         .iter()
         .map(|anchor| anchor.gain)
@@ -1511,6 +1566,51 @@ fn render_verdict(report: &AbstentionReport, budget_tokens: usize) -> String {
     }
 }
 
+fn trim_render_text_to_tokens(text: &str, token_cap: usize) -> String {
+    let trimmed = text.trim();
+    if estimate_tokens(trimmed) <= token_cap {
+        return trimmed.to_owned();
+    }
+    let mut end = trimmed.len();
+    while end > 0 {
+        let piece = trimmed[..end].trim_end();
+        let tokens = estimate_tokens(piece);
+        if tokens <= token_cap {
+            return piece.to_owned();
+        }
+        let trim_bytes = ((tokens - token_cap) * 2).max(1);
+        end = piece.len().saturating_sub(trim_bytes);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    String::new()
+}
+
+fn shared_prefix_bytes(left: &str, right: &str) -> usize {
+    let mut bytes = 0usize;
+    for (left_char, right_char) in left.chars().zip(right.chars()) {
+        if left_char != right_char {
+            break;
+        }
+        bytes += left_char.len_utf8();
+    }
+    bytes
+}
+
+fn compact_state_diff_text(text: &str, other: &str, token_cap: usize) -> String {
+    let trimmed = text.trim();
+    if estimate_tokens(trimmed) <= token_cap {
+        return trimmed.to_owned();
+    }
+    let prefix = shared_prefix_bytes(trimmed, other.trim());
+    let mut tail_start = prefix.saturating_sub(24);
+    while tail_start < prefix && !trimmed.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    trim_render_text_to_tokens(&trimmed[tail_start.min(prefix)..], token_cap)
+}
+
 fn compose_rendered(
     spans: &[ExtractedSpan],
     diffs: &[StateDiff],
@@ -1554,10 +1654,29 @@ fn compose_rendered(
     }
     if !diffs.is_empty() {
         out.push_str("[State Diff]\n");
-        for diff in diffs {
+        let diff_count = if compact {
+            diffs.len().min(1)
+        } else {
+            diffs.len()
+        };
+        for diff in &diffs[..diff_count] {
+            let (earlier_source, later_source, earlier_text, later_text) = if compact {
+                (
+                    compact_group_tag(&diff.earlier_source, None),
+                    compact_group_tag(&diff.later_source, None),
+                    compact_state_diff_text(&diff.earlier_text, &diff.later_text, 16),
+                    compact_state_diff_text(&diff.later_text, &diff.earlier_text, 16),
+                )
+            } else {
+                (
+                    diff.earlier_source.clone(),
+                    diff.later_source.clone(),
+                    diff.earlier_text.clone(),
+                    diff.later_text.clone(),
+                )
+            };
             out.push_str(&format!(
-                "- earlier {}: {}\n+ later {}: {}\n",
-                diff.earlier_source, diff.earlier_text, diff.later_source, diff.later_text
+                "- earlier {earlier_source}: {earlier_text}\n+ later {later_source}: {later_text}\n"
             ));
         }
     }
@@ -1725,7 +1844,7 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
     let analysis = QueryAnalysis::new(engine, query);
     let mut direct_candidates = retrieve_direct_candidates(engine, &analysis);
     let candidates = apply_associative_pulses(engine, &analysis, direct_candidates.clone());
-    direct_candidates.truncate(256);
+    direct_candidates.truncate(candidate_limit(engine));
     let direct_limit = if budget_tokens <= 800 { 64 } else { 180 };
     // Abstention is a counterfactual exact-copy measurement. Ranking for
     // rendering may use associative PMI pulses, but the coverage mask and
@@ -2587,6 +2706,288 @@ mod tests {
         for span in &wide.spans {
             assert!(wide.rendered.contains(&span.text));
             assert!(engine.records[span.record_index].text.contains(&span.text));
+        }
+    }
+
+    fn scale_corpus(record_count: usize) -> (SpanEngine, usize) {
+        let target = record_count / 2 + 1;
+        let shared_total = (record_count / 50).max(1);
+        let extra_shared = shared_total.saturating_sub(1);
+        let non_target_positions = record_count - 1;
+        let mut engine = SpanEngine::new();
+        for index in 0..record_count {
+            let ordinal = if index < target { index } else { index - 1 };
+            let extra = extra_shared > 0
+                && (ordinal * extra_shared / non_target_positions)
+                    != ((ordinal + 1) * extra_shared / non_target_positions);
+            let shared = index == target || extra;
+            let mut text = format!(
+                "ordinary notebook entry {index:04} with mutable routine details and measured context"
+            );
+            if shared {
+                text.push_str(" qzscale");
+            }
+            text.push_str(" bounded context words remain neutral");
+            if index == target {
+                text.push_str(" zxneedle");
+            }
+            text.push_str(" trailing ordinary notebook closure");
+            engine.append_record(RecordInput {
+                id: format!("scale{index}"),
+                source: "memory/scale".into(),
+                timestamp_epoch: Some(index as i64),
+                timestamp_label: None,
+                session_id: Some("scale".into()),
+                text,
+            });
+        }
+        (engine, target)
+    }
+
+    fn shared_match_weight(
+        analysis: &QueryAnalysis,
+        candidates: &[Candidate],
+        target: usize,
+    ) -> Option<f64> {
+        let shared_start = analysis.normalized.find("qzscale")?;
+        let shared_end = shared_start + "qzscale".len();
+        candidates
+            .iter()
+            .find(|candidate| candidate.record_index == target)?
+            .matches
+            .iter()
+            .filter(|item| !item.timestamp)
+            .filter(|item| item.query_start < shared_end && shared_start < item.query_end)
+            .map(|item| item.weight)
+            .reduce(f64::max)
+    }
+
+    #[test]
+    fn mdl_copy_cost_and_needle_recall_are_scale_invariant() {
+        assert!((rarity_copy_cost(1, 50) - 1.0).abs() < 0.03);
+        assert!((rarity_copy_cost(1, 50) - rarity_copy_cost(40, 2000)).abs() < 1e-9);
+        let query = "zxneedle qzscale";
+        let mut gains = Vec::new();
+        for (record_count, expected_posting_limit) in [(50usize, 256usize), (2000, 1000)] {
+            let (engine, target) = scale_corpus(record_count);
+            assert_eq!(posting_limit(&engine), expected_posting_limit);
+            let analysis = QueryAnalysis::new(&engine, query);
+            let candidates = retrieve_direct_candidates(&engine, &analysis);
+            assert_eq!(
+                candidates.first().map(|candidate| candidate.record_index),
+                Some(target),
+                "needle was not rank 1 at N={record_count}: {:?}",
+                candidates.iter().take(4).collect::<Vec<_>>()
+            );
+            let gain = candidates[0].static_gain;
+            assert!(
+                gain > 0.0,
+                "needle candidate had non-positive gain at N={record_count}"
+            );
+            let shared_weight = shared_match_weight(&analysis, &candidates, target)
+                .unwrap_or_else(|| panic!("shared proportional match missing at N={record_count}"));
+            assert!(
+                shared_weight > 0.0,
+                "shared proportional match had non-positive gain at N={record_count}"
+            );
+            gains.push(gain);
+        }
+        let gain_ratio = gains[0].min(gains[1]) / gains[0].max(gains[1]);
+        assert!(
+            gain_ratio >= 0.50,
+            "needle gain changed too much with scale: N50={} N2000={} ratio={gain_ratio}",
+            gains[0],
+            gains[1]
+        );
+    }
+
+    #[test]
+    fn tight_state_diff_rendering_is_compact() {
+        let long_text = format!(
+            "deterministic retrieval backend = {}",
+            "東京大阪名古屋".repeat(18)
+        );
+        let diff = StateDiff {
+            anchor: "deterministic retrieval backend".into(),
+            earlier_record_id: "old".into(),
+            later_record_id: "new".into(),
+            earlier_source: "src/deeply/nested/configuration/older.rs".into(),
+            later_source: "src/deeply/nested/configuration/newer.rs".into(),
+            earlier_text: long_text.clone(),
+            later_text: long_text.replace('東', "北"),
+            score: 10.0,
+        };
+        let report = AbstentionReport {
+            verdict: crate::abstain::Verdict::Grounded,
+            confidence: 0.9,
+            total_bits: 10.0,
+            explained_bits: 9.0,
+            coverage_ratio: 0.9,
+            rare_coverage: 0.9,
+            missing_spans: Vec::new(),
+            contiguous_coverage: 0.9,
+            coverage_islands: 1,
+        };
+        let rendered = compose_rendered(&[], &[diff.clone(), diff.clone(), diff], &report, 500);
+        assert_eq!(rendered.matches("- earlier").count(), 1);
+        assert!(
+            estimate_tokens(&rendered) <= 90,
+            "compact diff rendering too large: {} tokens\n{rendered}",
+            estimate_tokens(&rendered)
+        );
+        assert!(!rendered.contains("deeply/nested"));
+        assert!(rendered.contains("[Verdict]"));
+    }
+
+    #[test]
+    fn multi_file_codebase_query_keeps_needle_spans_despite_state_diffs() {
+        let mut engine = SpanEngine::new();
+        let filler = "ordinary implementation detail line\n".repeat(24);
+        let later_reuses = (0..36)
+            .map(|index| format!("fn reuse_{index}() {{ alphaengine.append_turn(turn); }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let engine_text = format!(
+            "pub struct AlphaEngine {{\n    turns: Vec<Turn>,\n}}\n\n{filler}\npub fn append_turn(&mut self, turn: Turn) {{\n    self.turns.push(turn);\n}}\n\n{filler}\n{later_reuses}"
+        );
+        engine.append_record(RecordInput {
+            id: "engine".into(),
+            source: "src/engine.rs".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: engine_text,
+        });
+        for (index, text) in [
+            "deterministic retrieval backend = zxqoldvaluewithrarebits qzxvrtnblqpwoeiurtyzmxksjdhfqpla",
+            "deterministic retrieval backend = vrtnewvaluewithrarebits vrtqzxnblqwpoerutyzmxklsjdhfpqma",
+            "deterministic retrieval cache = nbloldvaluewithrarebits qzxvrtnblqpwoeiurtyzmxksjdhfqplb",
+            "deterministic retrieval cache = qzxnewvaluewithrarebits vrtqzxnblqwpoerutyzmxklsjdhfpqmc",
+            "deterministic retrieval snapshot = pqmoldvaluewithrarebits qzxvrtnblqpwoeiurtyzmxksjdhfqpld",
+            "deterministic retrieval snapshot = xqznewvaluewithrarebits vrtqzxnblqwpoerutyzmxklsjdhfpqme",
+        ]
+        .iter()
+        .enumerate()
+        {
+            engine.append_record(RecordInput {
+                id: format!("fork{index}"),
+                source: format!("src/deeply/nested/configuration/file{index}.rs"),
+                timestamp_epoch: Some(index as i64 + 1),
+                timestamp_label: None,
+                session_id: None,
+                text: (*text).into(),
+            });
+        }
+        for index in 0..7usize {
+            engine.append_record(RecordInput {
+                id: format!("file{index}"),
+                source: format!("src/file{index}.rs"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text: format!(
+                    "ordinary module {index}\nAlphaEngine deterministic retrieval helper {index}"
+                ),
+            });
+        }
+        let output = search(
+            &engine,
+            "AlphaEngine append_turn deterministic retrieval",
+            500,
+        );
+        assert!(
+            !output.state_diffs.is_empty(),
+            "synthetic fork pressure did not produce a state diff"
+        );
+        assert_ne!(
+            output.verdict,
+            crate::abstain::Verdict::Abstain,
+            "codebase query unexpectedly abstained: {}",
+            output.rendered
+        );
+        assert!(
+            output
+                .spans
+                .iter()
+                .any(|span| span.text.contains("append_turn")),
+            "append_turn needle missing from spans: {:?}",
+            output
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            output.spans.len() >= 6,
+            "state diffs crowded out multi-file spans ({} spans): {}",
+            output.spans.len(),
+            output.rendered
+        );
+        assert!(output.estimated_tokens <= 500);
+        for span in &output.spans {
+            assert!(engine.records[span.record_index].text.contains(&span.text));
+        }
+    }
+
+    #[test]
+    fn phase_one_near_duplicate_logs_are_suppressed_and_state_forks_survive() {
+        let mut logs = SpanEngine::new();
+        for (index, text) in [
+            "[2024-01-01 10:00] error NX-4411: flux capacitor calibration failed",
+            "[2024-02-03 12:00] error NX-4411: flux capacitor calibration failed",
+            "[2024-03-05 14:00] error NX-4411: flux capacitor calibration failed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            logs.append_record(RecordInput {
+                id: format!("dup{index}"),
+                source: "memory/logs".into(),
+                timestamp_epoch: Some(index as i64),
+                timestamp_label: None,
+                session_id: Some("logs".into()),
+                text: (*text).into(),
+            });
+        }
+        let analysis = QueryAnalysis::new(&logs, "Why did error NX-4411 happen?");
+        let candidates = retrieve_direct_candidates(&logs, &analysis);
+        let (anchors, _, _) = select_anchors(&logs, &analysis, &candidates, 6, false);
+        let duplicate_anchors = anchors
+            .iter()
+            .filter(|anchor| anchor.record_index < 3)
+            .count();
+        assert!(
+            duplicate_anchors <= 1,
+            "phase one selected near-duplicate logs: {anchors:?}"
+        );
+
+        let mut configs = SpanEngine::new();
+        for (index, text) in [
+            "service_port = 8080\nworker_count = 4",
+            "service_port = 9090\nworker_count = 4",
+        ]
+        .iter()
+        .enumerate()
+        {
+            configs.append_record(RecordInput {
+                id: format!("cfg{index}"),
+                source: "memory/config".into(),
+                timestamp_epoch: Some(index as i64 + 1),
+                timestamp_label: None,
+                session_id: Some("config".into()),
+                text: (*text).into(),
+            });
+        }
+        let analysis = QueryAnalysis::new(&configs, "What is service_port now?");
+        let candidates = retrieve_direct_candidates(&configs, &analysis);
+        let (anchors, _, _) = select_anchors(&configs, &analysis, &candidates, 4, false);
+        for record_index in [0usize, 1] {
+            assert!(
+                anchors
+                    .iter()
+                    .any(|anchor| anchor.record_index == record_index),
+                "state fork record {record_index} was incorrectly suppressed: {anchors:?}"
+            );
         }
     }
 }
