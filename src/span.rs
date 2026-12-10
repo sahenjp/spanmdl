@@ -1,4 +1,6 @@
-use crate::model::{estimate_tokens, normalize_text, FastMap, Record, SpanEngine};
+use crate::model::{
+    estimate_tokens, normalize_text, same_record_context, FastMap, Record, SpanEngine,
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +175,7 @@ pub(crate) fn near_duplicate_window_texts(
     right_focus: (usize, usize),
     right: &str,
 ) -> bool {
-    if left_record.source != right_record.source || left.is_empty() || right.is_empty() {
+    if !same_record_context(left_record, right_record) || left.is_empty() || right.is_empty() {
         return false;
     }
     if left == right {
@@ -845,6 +847,9 @@ pub fn extract_spans(
                     let Some(other_record) = engine.record(other.record_index) else {
                         continue;
                     };
+                    if !same_record_context(record, other_record) {
+                        continue;
+                    }
                     let other_focus = if other.normalized_start == 0 && other.normalized_end <= 1 {
                         (0, other_record.normalized.len())
                     } else {
@@ -875,15 +880,24 @@ pub fn extract_spans(
         return Vec::new();
     }
 
-    let unique_sources = unique
+    let mut anchor_record_indices: Vec<usize> =
+        unique.iter().map(|anchor| anchor.record_index).collect();
+    anchor_record_indices.sort_unstable();
+    anchor_record_indices.dedup();
+    let mut anchor_record_lengths: Vec<usize> = anchor_record_indices
         .iter()
-        .filter_map(|anchor| engine.record(anchor.record_index))
-        .map(|record| record.source.as_str())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    let multi_file_tight = budget_tokens <= 800 && unique_sources >= 4;
+        .filter_map(|&record_index| engine.record(record_index))
+        .map(|record| record.text.len())
+        .collect();
+    anchor_record_lengths.sort_unstable();
+    let median_anchor_record_len = anchor_record_lengths
+        .get(anchor_record_lengths.len() / 2)
+        .copied()
+        .unwrap_or(0);
+    let long_file_corpus = median_anchor_record_len > 2000;
+    let long_file_tight = budget_tokens <= 800 && long_file_corpus;
     let compact_body = if budget_tokens <= 800 {
-        if multi_file_tight {
+        if long_file_tight {
             (budget_tokens / 10).clamp(24, 55)
         } else {
             10
@@ -892,7 +906,7 @@ pub fn extract_spans(
         96
     };
     let expanded_body = if budget_tokens <= 800 {
-        if multi_file_tight {
+        if long_file_tight {
             55
         } else {
             40
@@ -918,7 +932,7 @@ pub fn extract_spans(
         let long_record = record_len > 512;
         if budget_tokens <= 800 && nonascii_copy {
             24
-        } else if multi_file_tight {
+        } else if long_file_tight {
             compact_body
         } else if long_dialogue_turn {
             8
@@ -1027,7 +1041,7 @@ pub fn extract_spans(
     // valuable: widen already-selected contiguous line/sentence windows. This
     // uses the residual budget instead of imposing an artificial span-count cap.
     let tight_budget = budget_tokens <= 800;
-    let tight_widened_cap = if chosen.len() <= 6 { expanded_body } else { 24 };
+    let tight_widened_cap = if long_file_tight { expanded_body } else { 14 };
     for pass in 0..2 {
         if tight_budget && remaining < 40 {
             break;
@@ -1367,11 +1381,53 @@ mod tests {
     }
 
     #[test]
+    fn multi_source_dialogue_tight_budget_keeps_spans_dense() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        for session in 0..12usize {
+            let text = format!(
+                "short dialogue turn with ordinary context and needleevidence{session:02} inside"
+            );
+            engine.append_record(RecordInput {
+                id: format!("turn{session}"),
+                source: format!("dialogue/S{session}"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some(format!("S{session}")),
+                text,
+            });
+            let needle = format!("needleevidence{session:02}");
+            let pos = engine.records[session].normalized.find(&needle).unwrap();
+            anchors.push(SpanAnchor {
+                record_index: session,
+                normalized_start: pos,
+                normalized_end: pos + needle.len(),
+                score: 10.0 - session as f64 * 0.1,
+                bridge: false,
+                adds_query_bytes: true,
+            });
+        }
+        let spans = extract_spans(&engine, &anchors, 500);
+        assert!(
+            spans.len() >= 10,
+            "dialogue spans were treated like wide codebase files: {spans:?}"
+        );
+        for span in &spans {
+            assert!(
+                estimate_tokens(&span.text) <= 14,
+                "dialogue span exceeded tight widened cap: tokens={} text={:?}",
+                estimate_tokens(&span.text),
+                span.text
+            );
+        }
+    }
+
+    #[test]
     fn multi_file_tight_budget_keeps_file_spans_crisp() {
         let mut engine = SpanEngine::new();
         let mut anchors = Vec::new();
         for file in 0..5usize {
-            let padding = (0..90)
+            let padding = (0..180)
                 .map(|index| format!("plain{index:02}"))
                 .collect::<Vec<_>>()
                 .join(" ");

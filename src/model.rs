@@ -302,6 +302,10 @@ impl SeedIndex {
             .unwrap_or(0)
     }
 
+    pub fn doc_freq(&self, key: u64) -> usize {
+        self.document_frequency(key)
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.keys.len() * (8 + 4 + 4 + 4) + self.heads.len() * 32
     }
@@ -331,7 +335,7 @@ impl SeedIndex {
             return (Vec::new(), 0);
         };
         let per_record_limit = (limit / 32).clamp(4, 16);
-        let scan_limit = limit.saturating_mul(4).max(limit);
+        let scan_limit = limit.saturating_mul(2).min(2048);
         let mut grouped: FastMap<u32, Vec<u32>> = FastMap::default();
         let mut record_order = Vec::new();
         let mut scanned = 0usize;
@@ -771,7 +775,14 @@ impl PmiCodebook {
     }
 }
 
-fn same_local_line(a: &Record, b: &Record) -> bool {
+pub(crate) fn same_local_line(a: &Record, b: &Record) -> bool {
+    match (&a.session_id, &b.session_id) {
+        (Some(left), Some(right)) => left == right,
+        _ => a.source == b.source,
+    }
+}
+
+pub(crate) fn same_record_context(a: &Record, b: &Record) -> bool {
     a.source == b.source
         || matches!(
             (&a.session_id, &b.session_id),

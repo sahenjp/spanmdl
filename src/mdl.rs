@@ -1,8 +1,8 @@
 use crate::abstain::{evaluate_abstention, AbstentionReport};
 use crate::fork::{detect_state_diffs, StateDiff};
 use crate::model::{
-    estimate_tokens, high_surprisal_motifs, normalize_text, seed_key, FastMap, SpanEngine,
-    TIMESTAMP_POSITION_FLAG,
+    estimate_tokens, high_surprisal_motifs, normalize_text, same_local_line, same_record_context,
+    seed_key, FastMap, SpanEngine, TIMESTAMP_POSITION_FLAG,
 };
 use crate::span::{
     compact_group_tag, compact_header_enabled, extract_spans, matched_local_window_text,
@@ -438,12 +438,11 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
     let limit = posting_limit(engine);
     let seed_dfs: Vec<usize> = seeds
         .iter()
-        .map(|seed| engine.seeds.document_frequency(seed.key))
+        .map(|seed| engine.seeds.doc_freq(seed.key))
         .collect();
-    let has_rare_seed = record_count >= LARGE_CORPUS_RECORDS
-        && seed_dfs
-            .iter()
-            .any(|&df| df > 0 && (df as f64) / (record_count as f64) <= 0.35);
+    let has_rare_seed = seed_dfs
+        .iter()
+        .any(|&df| df > 0 && (df as f64) / (record_count as f64) <= 0.35);
     for (seed, df) in seeds.into_iter().zip(seed_dfs) {
         if df == 0 {
             continue;
@@ -983,6 +982,14 @@ fn near_duplicate_selected(
     let Some(record) = engine.record(candidate.record_index) else {
         return false;
     };
+    let has_context_anchor = anchors.iter().any(|anchor| {
+        engine
+            .record(anchor.record_index)
+            .is_some_and(|other| same_record_context(record, other))
+    });
+    if !has_context_anchor {
+        return false;
+    }
     let Some(focus) = matched_text_focus(&candidate.matches, candidate.associative_focus) else {
         return false;
     };
@@ -994,6 +1001,9 @@ fn near_duplicate_selected(
         let Some(other) = engine.record(anchor.record_index) else {
             return false;
         };
+        if !same_record_context(record, other) {
+            return false;
+        }
         let Some(other_focus) = matched_text_focus(&anchor.matches, anchor.focus_override) else {
             return false;
         };
@@ -1071,16 +1081,11 @@ pub(crate) fn select_anchors(
             if chosen[index] {
                 continue;
             }
-            let mut gain = marginal_gain(analysis, candidate, &residual)
+            let gain = marginal_gain(analysis, candidate, &residual)
                 + 0.60 * candidate.static_gain
                 + neighborhood_gain[index]
                 + candidate.associative_gain
                 + candidate.pair_gain;
-            if exact_duplicate_selected(engine, &anchors, candidate.record_index)
-                || near_duplicate_selected(engine, candidate, &anchors, &covered, &mut window_cache)
-            {
-                gain = 0.0;
-            }
             let replace = best.is_none_or(|(best_index, best_gain)| {
                 gain > best_gain
                     || (gain == best_gain
@@ -1093,6 +1098,18 @@ pub(crate) fn select_anchors(
         let Some((index, gain)) = best else { break };
         if gain <= 0.15 {
             break;
+        }
+        if exact_duplicate_selected(engine, &anchors, candidates[index].record_index)
+            || near_duplicate_selected(
+                engine,
+                &candidates[index],
+                &anchors,
+                &covered,
+                &mut window_cache,
+            )
+        {
+            chosen[index] = true;
+            continue;
         }
         chosen[index] = true;
         let candidate = &candidates[index];
@@ -1116,10 +1133,7 @@ pub(crate) fn select_anchors(
     while anchors.len() < max_anchors {
         let mut best: Option<(usize, f64)> = None;
         for (index, candidate) in candidates.iter().enumerate() {
-            if chosen[index]
-                || exact_duplicate_selected(engine, &anchors, candidate.record_index)
-                || (candidate.static_gain <= 0.0 && candidate.associative_gain <= 0.0)
-                || near_duplicate_selected(engine, candidate, &anchors, &covered, &mut window_cache)
+            if chosen[index] || (candidate.static_gain <= 0.0 && candidate.associative_gain <= 0.0)
             {
                 continue;
             }
@@ -1158,6 +1172,18 @@ pub(crate) fn select_anchors(
             }
         }
         let Some((index, gain)) = best else { break };
+        if exact_duplicate_selected(engine, &anchors, candidates[index].record_index)
+            || near_duplicate_selected(
+                engine,
+                &candidates[index],
+                &anchors,
+                &covered,
+                &mut window_cache,
+            )
+        {
+            chosen[index] = true;
+            continue;
+        }
         chosen[index] = true;
         let candidate = &candidates[index];
         let adds_query_bytes = adds_new_query_bytes(candidate, &covered);
@@ -1181,19 +1207,11 @@ fn char_boundaries(text: &str) -> Vec<usize> {
         .collect()
 }
 
-fn same_structural_line(a: &crate::model::Record, b: &crate::model::Record) -> bool {
-    a.source == b.source
-        || matches!(
-            (&a.session_id, &b.session_id),
-            (Some(left), Some(right)) if left == right
-        )
-}
-
 fn structural_neighbor(engine: &SpanEngine, record_index: usize, step: isize) -> Option<usize> {
     let neighbor = record_index.checked_add_signed(step)?;
     let current = engine.record(record_index)?;
     let record = engine.record(neighbor)?;
-    same_structural_line(current, record).then_some(neighbor)
+    same_local_line(current, record).then_some(neighbor)
 }
 
 fn push_bridge_string(
@@ -1587,6 +1605,25 @@ fn trim_render_text_to_tokens(text: &str, token_cap: usize) -> String {
     String::new()
 }
 
+fn trailing_render_text_to_tokens(text: &str, token_cap: usize) -> String {
+    let trimmed = text.trim();
+    if estimate_tokens(trimmed) <= token_cap {
+        return trimmed.to_owned();
+    }
+    let positions: Vec<usize> = trimmed
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(trimmed.len()))
+        .collect();
+    for start in positions.into_iter().skip(1) {
+        let piece = trimmed[start..].trim_start();
+        if estimate_tokens(piece) <= token_cap {
+            return piece.to_owned();
+        }
+    }
+    String::new()
+}
+
 fn shared_prefix_bytes(left: &str, right: &str) -> usize {
     let mut bytes = 0usize;
     for (left_char, right_char) in left.chars().zip(right.chars()) {
@@ -1598,17 +1635,51 @@ fn shared_prefix_bytes(left: &str, right: &str) -> usize {
     bytes
 }
 
+fn shared_suffix_bytes(left: &str, right: &str) -> usize {
+    let max = left.len().min(right.len());
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    let mut bytes = 0usize;
+    while bytes < max && left_bytes[left.len() - 1 - bytes] == right_bytes[right.len() - 1 - bytes]
+    {
+        bytes += 1;
+    }
+    while bytes > 0 {
+        let left_start = left.len() - bytes;
+        let right_start = right.len() - bytes;
+        if left.is_char_boundary(left_start) && right.is_char_boundary(right_start) {
+            break;
+        }
+        bytes -= 1;
+    }
+    bytes
+}
+
 fn compact_state_diff_text(text: &str, other: &str, token_cap: usize) -> String {
     let trimmed = text.trim();
     if estimate_tokens(trimmed) <= token_cap {
         return trimmed.to_owned();
     }
-    let prefix = shared_prefix_bytes(trimmed, other.trim());
-    let mut tail_start = prefix.saturating_sub(24);
-    while tail_start < prefix && !trimmed.is_char_boundary(tail_start) {
-        tail_start += 1;
+    let other = other.trim();
+    let prefix = shared_prefix_bytes(trimmed, other);
+    let suffix = shared_suffix_bytes(trimmed, other).min(trimmed.len().saturating_sub(prefix));
+    let divergence_end = trimmed.len().saturating_sub(suffix).max(prefix);
+    let divergence = trimmed.get(prefix..divergence_end).unwrap_or("");
+    let divergence_tokens = estimate_tokens(divergence);
+    if divergence_tokens >= token_cap {
+        return trailing_render_text_to_tokens(divergence, token_cap);
     }
-    trim_render_text_to_tokens(&trimmed[tail_start.min(prefix)..], token_cap)
+    let before_cap = (token_cap - divergence_tokens) / 2;
+    let before = trailing_render_text_to_tokens(&trimmed[..prefix], before_cap);
+    let used = divergence_tokens + estimate_tokens(&before);
+    let after_cap = token_cap.saturating_sub(used);
+    let after = trim_render_text_to_tokens(&trimmed[divergence_end..], after_cap);
+    let compacted = format!("{before}{divergence}{after}");
+    if estimate_tokens(&compacted) <= token_cap {
+        compacted
+    } else {
+        trim_render_text_to_tokens(&compacted, token_cap)
+    }
 }
 
 fn compose_rendered(
@@ -1664,8 +1735,8 @@ fn compose_rendered(
                 (
                     compact_group_tag(&diff.earlier_source, None),
                     compact_group_tag(&diff.later_source, None),
-                    compact_state_diff_text(&diff.earlier_text, &diff.later_text, 16),
-                    compact_state_diff_text(&diff.later_text, &diff.earlier_text, 16),
+                    compact_state_diff_text(&diff.earlier_text, &diff.later_text, 36),
+                    compact_state_diff_text(&diff.later_text, &diff.earlier_text, 36),
                 )
             } else {
                 (
@@ -1707,6 +1778,11 @@ fn fragmented_ascii_tokens(
         .normalized
         .char_indices()
         .map(|(start, c)| (start, start + c.len_utf8(), c))
+        .collect();
+    let indexed_seed_ranges: Vec<(usize, usize, usize)> = select_query_seeds(analysis)
+        .into_iter()
+        .filter(|seed| engine.seeds.doc_freq(seed.key) > 0)
+        .map(|seed| (seed.start, seed.end, seed.end - seed.start))
         .collect();
     let mut out = Vec::new();
     let mut novel_lowercase_candidates: Vec<(String, usize, usize)> = Vec::new();
@@ -1788,6 +1864,16 @@ fn fragmented_ascii_tokens(
                             best = best.max(item.1 - item.0);
                         }
                     }
+                    if let Some(indexed_best) = indexed_seed_ranges
+                        .iter()
+                        .filter(|&&(seed_start, seed_end, _)| {
+                            seed_start >= byte_start && seed_end <= byte_end
+                        })
+                        .map(|&(_, _, length)| length)
+                        .max()
+                    {
+                        best = best.max(indexed_best);
+                    }
                     if best < required {
                         let piece = if query.len() == analysis.normalized.len() {
                             query
@@ -1801,13 +1887,13 @@ fn fragmented_ascii_tokens(
                         });
                         // Novel technical vocabulary is often entirely lowercase
                         // (`hypervisor`, `ontology`). Ordinary verbs can be absent
-                        // from terse source text, so require corroboration from two
-                        // independent lowercase terms or one long term with zero
-                        // exact overlap. Pure surprisal: no word list involved.
+                        // from terse source text, so long lowercase terms are novel
+                        // only when exact-copy evidence leaves at most a two-byte
+                        // contiguous overlap. Pure surprisal: no word list involved.
                         let novel_lowercase = trust_lowercase_surprisal
                             && !identifier_like
                             && length >= 8
-                            && bits_per_byte >= 3.2
+                            && bits_per_byte >= 3.25
                             && piece.chars().all(|c| c.is_ascii_lowercase());
                         if identifier_like && !out.iter().any(|old| old == piece) {
                             out.push(piece.to_owned());
@@ -1819,15 +1905,8 @@ fn fragmented_ascii_tokens(
             }
         }
     }
-    let corroborated = novel_lowercase_candidates
-        .iter()
-        .map(|(piece, _, _)| piece.as_str())
-        .collect::<HashSet<_>>()
-        .len()
-        >= 2;
-    for (piece, length, best) in novel_lowercase_candidates {
-        let strong_singleton = length >= 10 && best == 0;
-        if (corroborated || strong_singleton) && !out.iter().any(|old| old == &piece) {
+    for (piece, _, best) in novel_lowercase_candidates {
+        if best <= 2 && !out.iter().any(|old| old == &piece) {
             out.push(piece);
         }
     }
@@ -2371,8 +2450,8 @@ mod tests {
             (
                 "filler",
                 "Ordinary dialogue fills the remaining space with unremarkable observations about \
-                 weather, travel plans, grocery lists, weekend routines, and the small details of \
-                 everyday conversation that a person would write down without any particular \
+                 weather, travel plans, grocery lists, weekend routines, performance measurements, \
+                 and the small details of everyday conversation that a person would write down without any particular \
                  purpose in mind at all.",
             ),
         ] {
@@ -2394,32 +2473,32 @@ mod tests {
             answerable.missing_spans
         );
 
-        let invented = search(
-            &engine,
+        for invented_query in [
             "Explain the quantum hypervisor ontology compiler",
-            500,
-        );
-        assert_eq!(
-            invented.verdict,
-            crate::abstain::Verdict::Abstain,
-            "unrecorded lowercase terms did not cleanly abstain: {:?}",
-            invented.missing_spans
-        );
-        assert!(
-            invented
-                .missing_spans
-                .iter()
-                .any(|span| span == "hypervisor" || span == "ontology"),
-            "novel lowercase terms missing from the abstention report: {:?}",
-            invented.missing_spans
-        );
+            "Explain the quantum hypervisor ontology compiler in this repository",
+        ] {
+            let invented = search(&engine, invented_query, 500);
+            assert_eq!(
+                invented.verdict,
+                crate::abstain::Verdict::Abstain,
+                "unrecorded lowercase terms did not cleanly abstain for {invented_query}: {:?}",
+                invented.missing_spans
+            );
+            for missing in ["hypervisor", "ontology"] {
+                assert!(
+                    invented.missing_spans.iter().any(|span| span == missing),
+                    "novel lowercase term {missing} missing from the abstention report: {:?}",
+                    invented.missing_spans
+                );
+            }
+        }
     }
 
     #[test]
     fn ordinary_lowercase_verb_does_not_force_abstention() {
         let mut engine = SpanEngine::new();
         let filler = "Ordinary engineering notes discuss modules, extraction pipelines, \
-                      measurements, maintenance, and implementation details with enough \
+                      measurements, maintenance, performance, and implementation details with enough \
                       repeated prose to train the compression model. ";
         engine.append_record(RecordInput {
             id: "filler".into(),
@@ -2885,7 +2964,7 @@ mod tests {
         let rendered = compose_rendered(&[], &[diff.clone(), diff.clone(), diff], &report, 500);
         assert_eq!(rendered.matches("- earlier").count(), 1);
         assert!(
-            estimate_tokens(&rendered) <= 90,
+            estimate_tokens(&rendered) <= 120,
             "compact diff rendering too large: {} tokens\n{rendered}",
             estimate_tokens(&rendered)
         );
@@ -2980,6 +3059,130 @@ mod tests {
         assert!(output.estimated_tokens <= 500);
         for span in &output.spans {
             assert!(engine.records[span.record_index].text.contains(&span.text));
+        }
+    }
+
+    #[test]
+    fn tight_budget_prefix_fork_diffs_and_duplicate_logs_match_benchmark_suite() {
+        let inputs = [
+            (
+                "en-old",
+                1,
+                "en1",
+                "Alice lives in Austin. Her badge is AX-17.",
+            ),
+            (
+                "en-new",
+                2,
+                "en2",
+                "Alice lives in Seattle. Her badge is AX-17.",
+            ),
+            (
+                "ja-old",
+                1,
+                "ja1",
+                "プロジェクト担当は田中です。連絡先は内線4821です。",
+            ),
+            (
+                "ja-new",
+                2,
+                "ja2",
+                "プロジェクト担当は佐藤です。連絡先は内線4821です。",
+            ),
+            (
+                "cfg-old",
+                1,
+                "cfg1",
+                "service_port = 8080\nworker_count = 4",
+            ),
+            (
+                "cfg-new",
+                2,
+                "cfg2",
+                "service_port = 9090\nworker_count = 4",
+            ),
+            (
+                "dup1",
+                1,
+                "d1",
+                "error NX-4411: flux capacitor calibration failed",
+            ),
+            (
+                "dup2",
+                1,
+                "d2",
+                "error NX-4411: flux capacitor calibration failed",
+            ),
+            (
+                "dup3",
+                1,
+                "d3",
+                "error NX-4411: flux capacitor calibration failed",
+            ),
+            (
+                "bridge-a",
+                1,
+                "b1",
+                "Alice discussed Project Kestrel in the planning meeting.",
+            ),
+            (
+                "bridge-b",
+                2,
+                "b2",
+                "Project Kestrel uses service_port 9341 in production.",
+            ),
+        ];
+        let mut engine = SpanEngine::new();
+        for (id, timestamp, session, text) in inputs {
+            engine.append_record(RecordInput {
+                id: id.into(),
+                source: "mem".into(),
+                timestamp_epoch: Some(timestamp),
+                timestamp_label: Some(format!("t{timestamp}")),
+                session_id: Some(session.into()),
+                text: text.into(),
+            });
+        }
+        engine.prepare();
+
+        let en = search(&engine, "Where does Alice live now?", 500);
+        assert!(!en.state_diffs.is_empty());
+        assert!(en.rendered.contains("Austin"), "{}", en.rendered);
+        assert!(en.rendered.contains("Seattle"), "{}", en.rendered);
+
+        let ja = search(&engine, "プロジェクト担当は誰ですか？", 500);
+        assert!(!ja.state_diffs.is_empty());
+        assert!(ja.rendered.contains("田中"), "{}", ja.rendered);
+        assert!(ja.rendered.contains("佐藤"), "{}", ja.rendered);
+
+        let cfg = search(&engine, "What is service_port now?", 500);
+        assert!(!cfg.state_diffs.is_empty());
+        assert!(cfg.rendered.contains("8080"), "{}", cfg.rendered);
+        assert!(cfg.rendered.contains("9090"), "{}", cfg.rendered);
+
+        let duplicate = search(&engine, "Why did error NX-4411 happen?", 500);
+        let duplicate_sources: HashSet<_> = duplicate
+            .spans
+            .iter()
+            .map(|span| span.record_id.as_str())
+            .collect();
+        assert!(
+            duplicate_sources.len() <= 2,
+            "duplicate log suppression failed: {:?}",
+            duplicate.spans
+        );
+
+        for output in [&en, &ja, &cfg] {
+            assert!(output.estimated_tokens <= 500);
+            for span in &output.spans {
+                assert!(
+                    inputs
+                        .iter()
+                        .any(|(_, _, _, text)| text.contains(&span.text)),
+                    "non-verbatim span: {:?}",
+                    span
+                );
+            }
         }
     }
 
