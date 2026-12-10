@@ -18,6 +18,7 @@ const MAX_QUERY_SEEDS: usize = 24;
 const MIN_POSTING_LIMIT: usize = 256;
 const MAX_POSTING_LIMIT: usize = 2048;
 const LARGE_CORPUS_RECORDS: usize = 1500;
+const SEED_SKIP_CORPUS_FLOOR: usize = 500;
 const RARITY_CORPUS_FLOOR: usize = 48;
 const LOCAL_WINDOW_BYTES: usize = 2048;
 
@@ -440,9 +441,10 @@ fn retrieve_direct_candidates(engine: &SpanEngine, analysis: &QueryAnalysis) -> 
         .iter()
         .map(|seed| engine.seeds.doc_freq(seed.key))
         .collect();
-    let has_rare_seed = seed_dfs
-        .iter()
-        .any(|&df| df > 0 && (df as f64) / (record_count as f64) <= 0.35);
+    let has_rare_seed = engine.record_count() >= SEED_SKIP_CORPUS_FLOOR
+        && seed_dfs
+            .iter()
+            .any(|&df| df > 0 && (df as f64) / (record_count as f64) <= 0.35);
     for (seed, df) in seeds.into_iter().zip(seed_dfs) {
         if df == 0 {
             continue;
@@ -2142,6 +2144,61 @@ mod tests {
                 .any(|span| span.eq_ignore_ascii_case("qx-9317")),
             "QX-9317 was reported missing: {:?}",
             output.missing_spans
+        );
+    }
+
+    #[test]
+    fn small_corpus_high_frequency_project_symbol_is_not_seed_skipped() {
+        let mut engine = SpanEngine::new();
+        for index in 0..40 {
+            let text = if index == 0 {
+                "packer engine retrieval runtime estimate_tokens counts evidence".to_owned()
+            } else if index < 25 {
+                format!("packer engine retrieval helper module {index}")
+            } else {
+                format!("unrelated filler module {index}")
+            };
+            engine.append_record(RecordInput {
+                id: format!("file{index}"),
+                source: format!("src/file{index}.rs"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text,
+            });
+        }
+
+        let query = "packer engine retrieval estimate_tokens";
+        let analysis = QueryAnalysis::new(&engine, query);
+        let candidates = retrieve_direct_candidates(&engine, &analysis);
+        assert!(
+            candidates.iter().any(|candidate| candidate
+                .matches
+                .iter()
+                .any(|matched| matched.query_start == 0 && matched.query_end >= 6)),
+            "high-frequency project symbol missing from direct candidates: {candidates:?}"
+        );
+
+        let output = search(&engine, query, 500);
+        assert_eq!(
+            output.verdict,
+            crate::abstain::Verdict::Grounded,
+            "small-corpus project symbol query did not ground: missing={:?} rendered={}",
+            output.missing_spans,
+            output.rendered
+        );
+        assert!(
+            output.spans.iter().any(|span| span.text.contains("packer")),
+            "high-frequency project symbol was not matched directly: {:?}",
+            output.spans
+        );
+        assert!(
+            output
+                .spans
+                .iter()
+                .any(|span| span.text.contains("estimate_tokens")),
+            "rare symbol was not matched directly: {:?}",
+            output.spans
         );
     }
 
