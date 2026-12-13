@@ -455,6 +455,7 @@ pub(crate) struct SeedLookupScratch {
     positions: Vec<Vec<u32>>,
     record_order: Vec<u32>,
     hits: Vec<(usize, usize)>,
+    scan_complete: bool,
 }
 
 impl SeedLookupScratch {
@@ -470,10 +471,15 @@ impl SeedLookupScratch {
         }
         self.record_order.clear();
         self.hits.clear();
+        self.scan_complete = false;
     }
 
     pub(crate) fn hits(&self) -> &[(usize, usize)] {
         &self.hits
+    }
+
+    pub(crate) fn scan_complete(&self) -> bool {
+        self.scan_complete
     }
 }
 
@@ -549,6 +555,7 @@ impl SeedIndex {
             scratch.positions[record_index].push(self.positions[index]);
             cursor = self.next[index];
         }
+        scratch.scan_complete = cursor == u32::MAX;
         for &record in &scratch.record_order {
             let positions = &mut scratch.positions[record as usize];
             positions.sort_unstable();

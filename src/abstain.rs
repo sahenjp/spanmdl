@@ -313,7 +313,7 @@ pub fn evaluate_abstention(
     {
         Verdict::Abstain
     } else if strong_local_explanation
-        || (coverage_ratio >= 0.28 && rare_coverage >= 0.55)
+        || (coverage_ratio >= 0.28 && rare_coverage >= 0.55 && coverage_islands <= 4)
         || (coverage_ratio >= 0.52 && rare_coverage >= 0.42)
         || coverage_ratio >= 0.38
     {

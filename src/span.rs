@@ -1,6 +1,7 @@
 use crate::model::{
     estimate_tokens, normalize_text, same_record_context, FastMap, Record, SpanEngine,
 };
+use crate::temporal::annotate_relative_dates;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +30,33 @@ pub struct ExtractedSpan {
     pub score: f64,
     pub bridge: bool,
     pub text: String,
+}
+
+/// Text exactly as `compose_rendered` renders one span body. The extracted
+/// span itself remains byte-verbatim; temporal grounding is a presentation
+/// layer and is enabled only for wide dialogue contexts.
+pub(crate) fn rendered_span_text<'a>(
+    span: &'a ExtractedSpan,
+    budget_tokens: usize,
+) -> std::borrow::Cow<'a, str> {
+    if budget_tokens > 800 && span.session_id.is_some() {
+        let annotated = annotate_relative_dates(&span.text, span.timestamp_label.as_deref());
+        if annotated == span.text {
+            std::borrow::Cow::Borrowed(span.text.as_str())
+        } else {
+            std::borrow::Cow::Owned(annotated)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(span.text.as_str())
+    }
+}
+
+/// Exact rendered body-token cost, including any deterministic temporal
+/// annotations that `compose_rendered` will insert. Selection and widening use
+/// this rather than the raw verbatim span cost so wide-budget packing agrees
+/// byte-for-byte with the final rendered context.
+pub(crate) fn rendered_span_text_tokens(span: &ExtractedSpan, budget_tokens: usize) -> usize {
+    estimate_tokens(&rendered_span_text(span, budget_tokens))
 }
 
 fn line_index_at(record: &Record, byte: usize) -> usize {
@@ -345,6 +373,34 @@ fn trim_centered_window_to_budget(
     }
 }
 
+/// End byte of a compact leading attribution prefix such as a speaker label.
+/// The test uses only character classes and the first colon before the focus;
+/// it carries no language vocabulary or date/parser rules.
+fn leading_attribution_end(text: &str, start: usize, focus_start: usize) -> Option<usize> {
+    if focus_start <= start {
+        return None;
+    }
+    let scan_end = focus_start.min(start.saturating_add(96));
+    let mut colon = None;
+    for (offset, c) in text.get(start..scan_end)?.char_indices() {
+        if c == '\n' || matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
+            return None;
+        }
+        if c == ':' {
+            colon = Some(start + offset + c.len_utf8());
+            break;
+        }
+    }
+    let colon = colon?;
+    let prefix = text.get(start..colon.saturating_sub(1))?;
+    let length = prefix.chars().count();
+    if (1..=48).contains(&length) && prefix.chars().any(char::is_alphanumeric) {
+        Some(colon)
+    } else {
+        None
+    }
+}
+
 fn bounded_sentence_window(
     record: &Record,
     start: usize,
@@ -463,6 +519,24 @@ fn bounded_sentence_window(
             best_end = refitted.1;
         }
     }
+    if record.session_id.is_some()
+        && best_start > start
+        && leading_attribution_end(text, start, focus_start).is_some()
+    {
+        let evidence_end = edges
+            .iter()
+            .copied()
+            .find(|edge| *edge >= focus_end)
+            .unwrap_or(best_end)
+            .max(focus_end)
+            .min(best_end);
+        if record.estimate_text_tokens(start, evidence_end) <= token_budget {
+            best_start = start;
+            best_end = evidence_end;
+        } else if record.estimate_text_tokens(start, best_end) <= token_budget {
+            best_start = start;
+        }
+    }
     (best_start, best_end.max(best_start))
 }
 
@@ -561,6 +635,43 @@ fn extract_one(
 }
 
 type RenderGroupKey = (String, Option<String>);
+type ChosenSpan = (SpanAnchor, ExtractedSpan, usize, usize);
+
+fn exact_marginal_fixed_overhead(
+    record: Option<&Record>,
+    group_key: &RenderGroupKey,
+    record_index: usize,
+    header_overhead: usize,
+    chosen: &[ChosenSpan],
+    budget_tokens: usize,
+) -> isize {
+    let item_overhead = record
+        .map(|record| render_item_overhead_for_record(record, budget_tokens))
+        .unwrap_or_else(|| render_item_overhead(budget_tokens));
+    let group_already_selected = chosen.iter().any(|(_, span, _, _)| {
+        span.source == group_key.0 && span.session_id.as_deref() == group_key.1.as_deref()
+    });
+    let gap_marker_delta = if budget_tokens > 800 && record.is_some_and(|r| r.session_id.is_some())
+    {
+        session_gap_marker_delta(
+            chosen.iter().filter_map(|(_, span, _, _)| {
+                (span.source == group_key.0 && span.session_id.as_deref() == group_key.1.as_deref())
+                    .then_some(span.record_index)
+            }),
+            record_index,
+        )
+    } else {
+        0
+    };
+    marginal_fixed_render_overhead(
+        header_overhead,
+        group_already_selected,
+        !chosen.is_empty(),
+        item_overhead,
+        gap_marker_delta,
+        budget_tokens,
+    )
+}
 
 fn anchor_group_key(engine: &SpanEngine, anchor: &SpanAnchor) -> RenderGroupKey {
     engine
@@ -706,7 +817,10 @@ pub fn render_group_header(
 ) -> String {
     if !compact {
         let mut header = String::from("[");
-        header.push_str(source);
+        let label_source = session_id
+            .filter(|session| last_path_segment(source) == *session)
+            .unwrap_or(source);
+        header.push_str(label_source);
         if let Some(label) = label {
             header.push_str(" | ");
             header.push_str(label);
@@ -726,16 +840,45 @@ pub fn render_group_header(
     }
 }
 
+/// A unique timestamp already identifies a dialogue group whose source path
+/// ends in its session ID. The span retains its full source and session ID.
+pub(crate) fn render_evidence_header(
+    source: &str,
+    session_id: Option<&str>,
+    label: Option<&str>,
+    compact: bool,
+    label_counts: &FastMap<&str, usize>,
+) -> String {
+    if !compact && session_id.is_some_and(|id| last_path_segment(source) == id) {
+        if let Some(label) = label.filter(|label| label_counts.get(label) == Some(&1)) {
+            return format!("[{label}]\n");
+        }
+    }
+    render_group_header(source, session_id, label, compact)
+}
+
+pub(crate) fn count_group_labels<'a>(
+    labels: impl Iterator<Item = &'a Option<String>>,
+) -> FastMap<&'a str, usize> {
+    let mut counts = FastMap::default();
+    for label in labels.filter_map(Option::as_deref) {
+        *counts.entry(label).or_default() += 1;
+    }
+    counts
+}
+
 fn render_header_overhead(
     group_key: &RenderGroupKey,
     label: Option<&str>,
     budget_tokens: usize,
+    label_counts: &FastMap<&str, usize>,
 ) -> usize {
-    let header = render_group_header(
+    let header = render_evidence_header(
         &group_key.0,
         group_key.1.as_deref(),
         label,
         compact_header_enabled(budget_tokens),
+        label_counts,
     );
     estimate_tokens(&header).max(1)
 }
@@ -748,23 +891,329 @@ fn render_item_overhead(budget_tokens: usize) -> usize {
     }
 }
 
-fn fixed_render_overhead(
+fn render_item_overhead_for_record(record: &Record, budget_tokens: usize) -> usize {
+    if record.session_id.is_some() {
+        1
+    } else {
+        render_item_overhead(budget_tokens)
+    }
+}
+
+fn contiguous_edge_has_gap(left: usize, right: usize) -> bool {
+    right > left + 1
+}
+
+/// Change in the number of `...` lines after inserting one record into a
+/// session group's chronological render order. Filling a gap can make this
+/// negative; the exact signed delta is part of the marginal packing cost.
+fn session_gap_marker_delta(
+    existing_indices: impl IntoIterator<Item = usize>,
+    new_index: usize,
+) -> isize {
+    let mut before: Option<usize> = None;
+    let mut after: Option<usize> = None;
+    for index in existing_indices {
+        if index < new_index {
+            before = Some(before.map_or(index, |old| old.max(index)));
+        } else if index > new_index {
+            after = Some(after.map_or(index, |old| old.min(index)));
+        }
+    }
+    let mut delta = 0isize;
+    if let Some(left) = before {
+        delta += isize::from(contiguous_edge_has_gap(left, new_index));
+    }
+    if let Some(right) = after {
+        delta += isize::from(contiguous_edge_has_gap(new_index, right));
+    }
+    if let (Some(left), Some(right)) = (before, after) {
+        delta -= isize::from(contiguous_edge_has_gap(left, right));
+    }
+    delta
+}
+
+fn episode_group_cap(budget_tokens: usize) -> usize {
+    if budget_tokens <= 3600 {
+        8
+    } else {
+        12
+    }
+}
+
+fn selected_dialogue_group_count(chosen: &[ChosenSpan]) -> usize {
+    let mut groups = std::collections::BTreeSet::new();
+    for (_, span, _, _) in chosen {
+        if span.session_id.is_some() {
+            groups.insert((span.source.as_str(), span.session_id.as_deref()));
+        }
+    }
+    groups.len()
+}
+
+/// Exact fixed render cost of adding a contiguous episode batch. Because the
+/// final rendered order inside one session is chronological, gap-marker cost
+/// is the difference between the gap counts before and after the batch union;
+/// filling a hole therefore has a negative information cost exactly as it
+/// removes a `...` line.
+fn marginal_fixed_render_overhead(
     header_overhead: usize,
     group_already_selected: bool,
+    any_group_selected: bool,
+    item_overhead: usize,
+    gap_marker_delta: isize,
     budget_tokens: usize,
-) -> usize {
-    render_item_overhead(budget_tokens)
-        + if group_already_selected {
-            0
-        } else {
-            header_overhead
+) -> isize {
+    let mut cost = item_overhead as isize;
+    if !group_already_selected {
+        cost += header_overhead as isize;
+        if budget_tokens > 800 && any_group_selected {
+            cost += 1;
         }
+    }
+    if budget_tokens > 800 {
+        cost += gap_marker_delta * estimate_tokens("...\n") as isize;
+    }
+    cost
+}
+
+/// Split ascending, deduplicated record indices into maximal contiguous runs.
+fn contiguous_blocks(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    if indices.is_empty() {
+        return blocks;
+    }
+    let mut start = 0;
+    for position in 1..=indices.len() {
+        if position == indices.len() || indices[position] - indices[position - 1] > 1 {
+            blocks.push((indices[start], indices[position - 1]));
+            start = position;
+        }
+    }
+    blocks
+}
+
+/// Contiguous episode packing for large budgets: after the greedy loop has
+/// picked its evidence, dialogue sessions that contributed several turns
+/// should render as gap-free episodes instead of isolated turns separated by
+/// `...` markers. Pass A closes small intra-session gaps by inserting the
+/// complete missing turns; Pass B deepens the strongest episodes with one
+/// adjacent wing turn at a time. Every insertion is priced with the exact
+/// marginal header/item/gap-marker accounting the greedy loop uses, so the
+/// rendered output stays within `budget_tokens`.
+struct EpisodePacker<'a> {
+    engine: &'a SpanEngine,
+    budget_tokens: usize,
+    filler_budget: usize,
+    chosen: &'a mut Vec<ChosenSpan>,
+    group_tokens: &'a mut FastMap<RenderGroupKey, f64>,
+    remaining: &'a mut usize,
+}
+
+impl EpisodePacker<'_> {
+    fn session_groups(&self) -> Vec<(RenderGroupKey, Vec<usize>)> {
+        let mut groups: Vec<(RenderGroupKey, Vec<usize>)> = Vec::new();
+        for (_, span, _, _) in self.chosen.iter() {
+            if span.session_id.is_none() {
+                continue;
+            }
+            let key = (span.source.clone(), span.session_id.clone());
+            match groups
+                .iter_mut()
+                .find(|(group_key, _)| group_key.0 == key.0 && group_key.1 == key.1)
+            {
+                Some((_, indices)) => indices.push(span.record_index),
+                None => groups.push((key, vec![span.record_index])),
+            }
+        }
+        for (_, indices) in &mut groups {
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        groups
+    }
+
+    fn group_anchor_score(&self, key: &RenderGroupKey) -> f64 {
+        self.chosen
+            .iter()
+            .filter(|(_, span, _, _)| {
+                span.source == key.0 && span.session_id.as_deref() == key.1.as_deref()
+            })
+            .map(|(anchor, _, _, _)| anchor.score)
+            .fold(0.0f64, f64::max)
+    }
+
+    /// Insert one complete session turn, priced with the exact marginal render
+    /// accounting. Returns false when the record does not exist, belongs to a
+    /// different session, is already chosen, or exceeds the residual budget.
+    /// Short turns render completely; a long turn contributes its budgeted
+    /// leading episode window rather than blocking episode continuity.
+    fn insert_complete_record(
+        &mut self,
+        record_index: usize,
+        score: f64,
+        group: &RenderGroupKey,
+    ) -> bool {
+        let Some(record) = self.engine.record(record_index) else {
+            return false;
+        };
+        if record.session_id.is_none()
+            || record.source != group.0
+            || record.session_id.as_deref() != group.1.as_deref()
+        {
+            return false;
+        }
+        let whole_tokens = record.estimate_text_tokens(0, record.text.len());
+        if whole_tokens == 0 {
+            return false;
+        }
+        if self
+            .chosen
+            .iter()
+            .any(|(_, span, _, _)| span.record_index == record_index)
+        {
+            return false;
+        }
+        let anchor = SpanAnchor {
+            record_index,
+            normalized_start: 0,
+            normalized_end: record.normalized.len(),
+            score,
+            bridge: false,
+            adds_query_bytes: false,
+        };
+        let Some(span) = extract_one(self.engine, anchor, self.filler_budget) else {
+            return false;
+        };
+        let group_key = (record.source.clone(), record.session_id.clone());
+        let fixed = exact_marginal_fixed_overhead(
+            Some(record),
+            &group_key,
+            record_index,
+            0,
+            self.chosen,
+            self.budget_tokens,
+        );
+        let text_tokens = rendered_span_text_tokens(&span, self.budget_tokens);
+        let cost = fixed + text_tokens as isize;
+        if cost > *self.remaining as isize {
+            return false;
+        }
+        *self.remaining = (*self.remaining as isize - cost).max(0) as usize;
+        *self.group_tokens.entry(group_key).or_insert(0.0) += text_tokens as f64;
+        self.chosen
+            .push((anchor, span, self.filler_budget, text_tokens));
+        true
+    }
+
+    /// Pass A: bridge selected turns of one session that sit two to three
+    /// records apart by inserting every missing turn as a complete record,
+    /// turning `turn 10 ... turn 12` into a seamless `[10, 11, 12]` episode.
+    /// A gap is only eligible when every intervening record exists in the same
+    /// session. Long bridge turns contribute their bounded leading window;
+    /// because fills are inserted in ascending order they can never create a
+    /// new gap marker.
+    fn close_session_gaps(&mut self) {
+        loop {
+            if *self.remaining <= 20 {
+                break;
+            }
+            let groups = self.session_groups();
+            let mut filled = false;
+            'gaps: for (key, indices) in &groups {
+                for pair in indices.windows(2) {
+                    let (left, right) = (pair[0], pair[1]);
+                    let gap = right - left;
+                    if gap <= 1 || gap > 3 {
+                        continue;
+                    }
+                    let missing: Vec<usize> = (left + 1..right).collect();
+                    let eligible = missing.iter().all(|&record_index| {
+                        self.engine.record(record_index).is_some_and(|record| {
+                            record.session_id.is_some()
+                                && record.source == key.0
+                                && record.session_id.as_deref() == key.1.as_deref()
+                        })
+                    });
+                    if !eligible {
+                        continue;
+                    }
+                    let score = self.group_anchor_score(key);
+                    for record_index in missing {
+                        if !self.insert_complete_record(record_index, score, key) {
+                            break;
+                        }
+                        filled = true;
+                    }
+                    if filled {
+                        break 'gaps;
+                    }
+                }
+            }
+            if !filled {
+                break;
+            }
+        }
+    }
+
+    /// Pass B: deepen the highest-scoring episodes by extending the boundary
+    /// of each contiguous block with one adjacent same-session turn, right
+    /// wing first, while the residual budget allows it.
+    fn deepen_top_episodes(&mut self) {
+        loop {
+            if *self.remaining <= 40 {
+                break;
+            }
+            let mut groups: Vec<(RenderGroupKey, Vec<usize>, f64)> = self
+                .session_groups()
+                .into_iter()
+                .map(|(key, indices)| {
+                    let score = self.group_anchor_score(&key);
+                    (key, indices, score)
+                })
+                .collect();
+            groups.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            let mut grew = false;
+            for (key, indices, score) in &groups {
+                for (min_index, max_index) in contiguous_blocks(indices) {
+                    if *self.remaining <= 40 {
+                        break;
+                    }
+                    // Episode depth is bounded: residual budget may round a
+                    // window into an up-to-seven-turn scene, but must not keep
+                    // walking an entire session and crowd out independent
+                    // evidence. Gap filling above is exempt because it removes
+                    // an existing discontinuity between selected evidence.
+                    if max_index - min_index + 1 >= 7 {
+                        continue;
+                    }
+                    for candidate in [max_index + 1, min_index.saturating_sub(1)] {
+                        if self.insert_complete_record(candidate, *score, key) {
+                            grew = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
 }
 
 pub fn extract_spans(
     engine: &SpanEngine,
     anchors: &[SpanAnchor],
     budget_tokens: usize,
+) -> Vec<ExtractedSpan> {
+    extract_spans_with_budgets(engine, anchors, budget_tokens, budget_tokens)
+}
+
+pub(crate) fn extract_spans_with_budgets(
+    engine: &SpanEngine,
+    anchors: &[SpanAnchor],
+    budget_tokens: usize,
+    spend_tokens: usize,
 ) -> Vec<ExtractedSpan> {
     if budget_tokens == 0 || anchors.is_empty() {
         return Vec::new();
@@ -818,9 +1267,11 @@ pub fn extract_spans(
         effective_anchor.adds_query_bytes |= *representative_adds;
         let anchor = &effective_anchor;
         let any_focus = anchor.normalized_start == 0 && anchor.normalized_end <= 1;
+        let dialogue_turn = record.session_id.is_some();
         let existing = unique.iter().position(|old| {
             old.record_index == anchor.record_index
-                && (any_focus
+                && (dialogue_turn
+                    || any_focus
                     || (old.normalized_start == 0 && old.normalized_end <= 1)
                     || (old.normalized_start < anchor.normalized_end
                         && anchor.normalized_start < old.normalized_end))
@@ -947,13 +1398,11 @@ pub fn extract_spans(
                         .get(anchor.normalized_start..anchor.normalized_end)
                 })
                 .is_some_and(|text| !text.is_ascii());
-            let record_len = engine
-                .record(anchor.record_index)
-                .map(|record| record.text.len())
-                .unwrap_or(0);
+            let record = engine.record(anchor.record_index);
+            let record_len = record.map_or(0, |record| record.text.len());
             let long_dialogue_turn = budget_tokens <= 800 && many_anchors && record_len > 256;
             let long_record = record_len > 512;
-            if budget_tokens <= 800 && nonascii_copy {
+            let nominal_body = if budget_tokens <= 800 && nonascii_copy {
                 24
             } else if long_file_tight {
                 compact_body
@@ -963,11 +1412,19 @@ pub fn extract_spans(
                 12
             } else {
                 compact_body
+            };
+            let whole_record_tokens = record
+                .filter(|_| budget_tokens > 800)
+                .map(|record| record.estimate_text_tokens(0, record.text.len()));
+            if whole_record_tokens.is_some_and(|tokens| tokens <= expanded_body) {
+                whole_record_tokens.unwrap_or(0).max(1)
+            } else {
+                nominal_body
             }
         })
         .collect();
-    let gamma = 0.45f64;
-    let mut remaining = budget_tokens;
+    let gamma = 0.45;
+    let mut remaining = spend_tokens.min(budget_tokens);
     let mut used = vec![false; unique.len()];
     let mut chosen: Vec<(SpanAnchor, ExtractedSpan, usize, usize)> = Vec::new();
     let group_keys: Vec<RenderGroupKey> = unique
@@ -993,6 +1450,7 @@ pub fn extract_spans(
             }
         }
     }
+    let label_counts = count_group_labels(group_labels.values());
     let group_header_overheads: Vec<usize> = group_keys
         .iter()
         .map(|key| {
@@ -1000,29 +1458,177 @@ pub fn extract_spans(
                 key,
                 group_labels.get(key).and_then(|label| label.as_deref()),
                 budget_tokens,
+                &label_counts,
             )
         })
         .collect();
     let mut group_tokens: FastMap<RenderGroupKey, f64> = FastMap::default();
+    let mut direct_contexts: std::collections::HashSet<(Option<String>, String)> =
+        std::collections::HashSet::new();
+    for anchor in unique.iter().filter(|anchor| !anchor.bridge) {
+        if let Some(record) = engine.record(anchor.record_index) {
+            direct_contexts.insert((record.session_id.clone(), record.source.clone()));
+        }
+    }
+    let corroborated_bridge_posterior = std::env::var("SPANMDL_TUNE_CORROBORATED_POSTERIOR")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.45);
+    let independent_bridge_posterior = std::env::var("SPANMDL_TUNE_INDEPENDENT_POSTERIOR")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.20);
+    let posterior_scales: Vec<f64> = unique
+        .iter()
+        .map(|anchor| {
+            if budget_tokens <= 800
+                || !anchor.bridge
+                || engine
+                    .record(anchor.record_index)
+                    .is_none_or(|record| record.session_id.is_none())
+            {
+                1.0
+            } else {
+                let context_corroborated =
+                    engine.record(anchor.record_index).is_some_and(|record| {
+                        direct_contexts
+                            .contains(&(record.session_id.clone(), record.source.clone()))
+                    });
+                if context_corroborated {
+                    corroborated_bridge_posterior
+                } else {
+                    independent_bridge_posterior
+                }
+            }
+        })
+        .collect();
 
+    let tune_f64 = |name: &str, default: f64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(default)
+    };
+    let gamma = tune_f64("SPANMDL_TUNE_GAMMA", gamma);
+    let high_group_share = tune_f64("SPANMDL_TUNE_GROUP_SHARE", 0.5);
+    let group_power = tune_f64("SPANMDL_TUNE_GROUP_POWER", 1.35);
+    let direct_boost = tune_f64("SPANMDL_TUNE_DIRECT_BOOST", 1.0);
+    let bridge_scale = tune_f64("SPANMDL_TUNE_BRIDGE_SCALE", 1.0);
+    let focus_boost = tune_f64("SPANMDL_TUNE_FOCUS_BOOST", 1.0);
+    let adds_boost = tune_f64("SPANMDL_TUNE_ADDS_BOOST", 1.0);
+    let episode_boost = tune_f64(
+        "SPANMDL_TUNE_EPISODE_BOOST",
+        if budget_tokens > 800 { 1.35 } else { 1.0 },
+    );
+    let adjacent_boost = tune_f64(
+        "SPANMDL_TUNE_ADJACENT_BOOST",
+        if budget_tokens > 800 { 1.45 } else { 1.0 },
+    );
+    // Evidence comes first. At dialogue scale, the greedy pass spends most of
+    // the budget on the highest-information anchors using the original
+    // single-evidence knapsack; a bounded reserve is then reserved for turning
+    // those anchors into seamless local episodes. This avoids the failure mode
+    // of episode-first packing, where five contextual turns around one noisy
+    // anchor crowd out independent evidence in another session.
+    let max_dialogue_groups = std::env::var("SPANMDL_TUNE_MAX_GROUPS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| episode_group_cap(budget_tokens));
+    let episode_mode = budget_tokens > 800
+        && unique.iter().any(|anchor| {
+            engine
+                .record(anchor.record_index)
+                .is_some_and(|record| record.session_id.is_some())
+        });
+    let strongest_score = unique
+        .iter()
+        .map(|anchor| anchor.score)
+        .fold(0.0f64, f64::max);
+    let episode_reserve_tokens = if episode_mode {
+        let fraction = tune_f64("SPANMDL_TUNE_EPISODE_RESERVE", 0.10).clamp(0.0, 0.40);
+        ((spend_tokens.min(budget_tokens)) as f64 * fraction) as usize
+    } else {
+        0
+    };
     loop {
+        if episode_reserve_tokens > 0 && remaining <= episode_reserve_tokens {
+            break;
+        }
         let mut best: Option<(usize, f64)> = None;
         for (index, anchor) in unique.iter().enumerate() {
             if used[index] {
                 continue;
             }
-            let cost = fixed_render_overhead(
-                group_header_overheads[index],
-                group_tokens.contains_key(&group_keys[index]),
-                budget_tokens,
-            ) + body_costs[index];
-            if cost > remaining {
+            let past_group_cap = budget_tokens > 800
+                && group_keys[index].1.is_some()
+                && selected_dialogue_group_count(&chosen) >= max_dialogue_groups
+                && !group_tokens.contains_key(&group_keys[index]);
+            let breadth_exempt = anchor.score >= 0.30 * strongest_score
+                || (!anchor.bridge && anchor.adds_query_bytes);
+            if past_group_cap && !breadth_exempt {
                 continue;
             }
+            let fixed_cost = exact_marginal_fixed_overhead(
+                engine.record(anchor.record_index),
+                &group_keys[index],
+                anchor.record_index,
+                group_header_overheads[index],
+                &chosen,
+                budget_tokens,
+            );
+            let cost = fixed_cost + body_costs[index] as isize;
+            if cost <= 0 || cost > remaining as isize {
+                continue;
+            }
+            let cost = cost as usize;
             let source_tokens = group_tokens.get(&group_keys[index]).copied().unwrap_or(0.0);
-            let saturation_scale = (0.22 * budget_tokens as f64).max(90.0);
-            let saturation = 1.0 / (1.0 + (source_tokens / saturation_scale).powf(1.35));
-            let priority = anchor.score * saturation / (cost as f64).powf(gamma);
+            let group_share = if budget_tokens > 800 && group_keys[index].1.is_some() {
+                high_group_share
+            } else {
+                0.22
+            };
+            let saturation_scale = (group_share * budget_tokens as f64).max(90.0);
+            let saturation = 1.0 / (1.0 + (source_tokens / saturation_scale).powf(group_power));
+            let class_scale = if anchor.bridge {
+                bridge_scale
+            } else {
+                direct_boost
+            };
+            let exact_focus = !(anchor.normalized_start == 0 && anchor.normalized_end <= 1);
+            let focus_scale = if exact_focus { focus_boost } else { 1.0 };
+            let adds_scale = if anchor.adds_query_bytes {
+                adds_boost
+            } else {
+                1.0
+            };
+            let group_already_selected = group_tokens.contains_key(&group_keys[index]);
+            let episode_scale = if group_already_selected {
+                episode_boost
+            } else {
+                1.0
+            };
+            let adjacent_scale = if engine.record(anchor.record_index).is_some_and(|record| {
+                chosen.iter().any(|(chosen_anchor, _, _, _)| {
+                    anchor.record_index != chosen_anchor.record_index
+                        && anchor.record_index.abs_diff(chosen_anchor.record_index) <= 2
+                        && engine
+                            .record(chosen_anchor.record_index)
+                            .is_some_and(|chosen_record| same_record_context(record, chosen_record))
+                })
+            }) {
+                adjacent_boost
+            } else {
+                1.0
+            };
+            let priority = anchor.score
+                * posterior_scales[index]
+                * saturation
+                * class_scale
+                * focus_scale
+                * adds_scale
+                * episode_scale
+                * adjacent_scale
+                / (cost as f64).powf(gamma);
             let replace = best.is_none_or(|(best_index, best_priority)| {
                 priority > best_priority
                     || (priority == best_priority
@@ -1035,18 +1641,19 @@ pub fn extract_spans(
         let Some((index, _)) = best else { break };
         used[index] = true;
         let anchor = unique[index];
-        let fixed = fixed_render_overhead(
+        let fixed = exact_marginal_fixed_overhead(
+            engine.record(anchor.record_index),
+            &group_keys[index],
+            anchor.record_index,
             group_header_overheads[index],
-            group_tokens.contains_key(&group_keys[index]),
+            &chosen,
             budget_tokens,
         );
-        if remaining <= fixed + 3 {
-            break;
+        let available = remaining as isize - fixed;
+        if available <= 0 {
+            continue;
         }
-        let allocation = body_costs[index].min(remaining - fixed);
-        if allocation < 4 {
-            break;
-        }
+        let allocation = body_costs[index].min(available as usize);
         let Some(span) = extract_one(engine, anchor, allocation) else {
             continue;
         };
@@ -1057,16 +1664,57 @@ pub fn extract_spans(
         }) {
             continue;
         }
-        let text_tokens = estimate_tokens(&span.text);
-        let cost = text_tokens + fixed;
-        if cost <= remaining {
-            remaining -= cost;
+        let text_tokens = rendered_span_text_tokens(&span, budget_tokens);
+        let cost = text_tokens as isize + fixed;
+        if cost >= 0 && cost <= remaining as isize {
+            remaining -= cost as usize;
             *group_tokens.entry(group_keys[index].clone()).or_insert(0.0) += text_tokens as f64;
             chosen.push((anchor, span, allocation, text_tokens));
         }
-        if remaining <= render_item_overhead(budget_tokens) + 5 {
+        if budget_tokens <= 800 && remaining <= render_item_overhead(budget_tokens) + 5 {
             break;
         }
+    }
+
+    if std::env::var_os("SPANMDL_DEBUG_EXTRACT").is_some() {
+        println!(
+            "greedy chosen={} remaining={} dialogue_groups={}",
+            chosen.len(),
+            remaining,
+            selected_dialogue_group_count(&chosen)
+        );
+        for (position, (anchor, span, _, text_tokens)) in chosen.iter().enumerate() {
+            println!(
+                "pick {position} id={} score={:.3} tokens={} bridge={} adds={} focus={}..{}",
+                engine
+                    .record(span.record_index)
+                    .map(|record| record.id.as_str())
+                    .unwrap_or("?"),
+                anchor.score,
+                text_tokens,
+                anchor.bridge,
+                anchor.adds_query_bytes,
+                anchor.normalized_start,
+                anchor.normalized_end
+            );
+        }
+    }
+
+    // Contiguous episode packing (large budgets only): close intra-session
+    // gaps and deepen the strongest episodes before per-span widening runs.
+    // Both passes spend only residual budget that widening would otherwise
+    // spread across already-selected windows.
+    if budget_tokens > 800 {
+        let mut packer = EpisodePacker {
+            engine,
+            budget_tokens,
+            filler_budget: expanded_body,
+            chosen: &mut chosen,
+            group_tokens: &mut group_tokens,
+            remaining: &mut remaining,
+        };
+        packer.close_session_gaps();
+        packer.deepen_top_episodes();
     }
 
     // Spend leftover budget where the greedy compression order says it is most
@@ -1101,19 +1749,31 @@ pub fn extract_spans(
             };
             let widened_cap = if tight_budget {
                 tight_widened_cap
+            } else if budget_tokens > 800
+                && engine
+                    .record(anchor.record_index)
+                    .is_some_and(|record| record.session_id.is_some())
+            {
+                engine
+                    .record(anchor.record_index)
+                    .map(|record| record.estimate_text_tokens(0, record.text.len()).max(1))
+                    .unwrap_or(expanded_body)
             } else {
                 expanded_body
             };
             if allocation >= widened_cap {
                 continue;
             }
-            let fixed = render_item_overhead(budget_tokens);
+            let fixed = engine
+                .record(anchor.record_index)
+                .map(|record| render_item_overhead_for_record(record, budget_tokens))
+                .unwrap_or_else(|| render_item_overhead(budget_tokens));
             let target = widened_cap.min(allocation + remaining / (2 - pass));
             if target <= allocation {
                 continue;
             }
             if let Some(new_span) = extract_one(engine, anchor, target) {
-                let new_text_tokens = estimate_tokens(&new_span.text);
+                let new_text_tokens = rendered_span_text_tokens(&new_span, budget_tokens);
                 let old_cost = old_text_tokens + fixed;
                 let new_cost = new_text_tokens + fixed;
                 if new_cost > old_cost && new_cost - old_cost <= remaining {
@@ -1137,31 +1797,33 @@ fn extracted_group_key(span: &ExtractedSpan) -> (String, Option<String>) {
     (span.source.clone(), span.session_id.clone())
 }
 
-/// Order spans exactly as they will be rendered: strongest session/source
-/// groups first, with every same-group span contiguous inside that group.
+/// Order spans exactly as they will be rendered: groups appear in the stream
+/// order of their first selected record, and spans inside each group remain in
+/// ascending stream order. Retrieval scores decide *what* is selected, never
+/// the chronology of evidence once selected.
 pub fn sort_spans_for_render(spans: &mut [ExtractedSpan]) {
-    let mut group_scores: std::collections::BTreeMap<(String, Option<String>), f64> =
+    let mut group_order: std::collections::BTreeMap<(String, Option<String>), usize> =
         std::collections::BTreeMap::new();
     for span in spans.iter() {
         let key = extracted_group_key(span);
-        group_scores
+        group_order
             .entry(key)
-            .and_modify(|score| *score = score.max(span.score))
-            .or_insert(span.score);
+            .and_modify(|order| *order = (*order).min(span.record_index))
+            .or_insert(span.record_index);
     }
     spans.sort_by(|a, b| {
         let key_a = extracted_group_key(a);
         let key_b = extracted_group_key(b);
         if key_a != key_b {
-            let group_a = group_scores.get(&key_a).copied().unwrap_or(0.0);
-            let group_b = group_scores.get(&key_b).copied().unwrap_or(0.0);
-            return group_b.total_cmp(&group_a).then_with(|| key_a.cmp(&key_b));
+            let group_a = group_order.get(&key_a).copied().unwrap_or(usize::MAX);
+            let group_b = group_order.get(&key_b).copied().unwrap_or(usize::MAX);
+            return group_a.cmp(&group_b).then_with(|| key_a.cmp(&key_b));
         }
-        b.score
-            .total_cmp(&a.score)
-            .then(a.record_id.cmp(&b.record_id))
+        a.record_index
+            .cmp(&b.record_index)
             .then(a.byte_start.cmp(&b.byte_start))
             .then(a.byte_end.cmp(&b.byte_end))
+            .then(a.record_id.cmp(&b.record_id))
     });
 }
 
@@ -1192,6 +1854,21 @@ mod tests {
         });
         let after = line_densities(&engine, &engine.records[0]);
         assert_ne!(before, *after);
+    }
+
+    #[test]
+    fn a_timestamp_can_replace_a_session_tag_only_when_unique() {
+        let label = Some("2024-03-02 17:19".to_owned());
+        let unique = count_group_labels([&label].into_iter());
+        let shared = count_group_labels([&label, &label].into_iter());
+        assert_eq!(
+            render_evidence_header("memory/S1", Some("S1"), label.as_deref(), false, &unique),
+            "[2024-03-02 17:19]\n"
+        );
+        assert_eq!(
+            render_evidence_header("memory/S1", Some("S1"), label.as_deref(), false, &shared),
+            "[S1 | 2024-03-02 17:19]\n"
+        );
     }
 
     #[test]
@@ -1250,6 +1927,89 @@ mod tests {
         assert!(end_clean, "mid-word end in {:?}", span.text);
         assert!(estimate_tokens(&span.text) <= 12);
         assert!(text.contains(&span.text));
+    }
+
+    #[test]
+    fn session_gap_filling_bridges_turns_into_contiguous_episode() {
+        let mut engine = SpanEngine::new();
+        let turns = [
+            "Alice: morning, anything new on the planning front?",
+            "Alice: the comet launch is scheduled for may 5th",
+            "Bob: great, I will send the comet launch invites",
+            "Alice: remember to book the comet launch venue too",
+            "Alice: on another note, my holiday photos are ready",
+        ];
+        for (index, text) in turns.iter().enumerate() {
+            engine.append_record(RecordInput {
+                id: format!("turn{index}"),
+                source: "corpus/S3".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("S3".into()),
+                text: (*text).into(),
+            });
+        }
+        let budget = 3250;
+        let focus = |record_index: usize| {
+            let needle = "comet launch";
+            let position = engine.records[record_index]
+                .normalized
+                .find(needle)
+                .unwrap();
+            SpanAnchor {
+                record_index,
+                normalized_start: position,
+                normalized_end: position + needle.len(),
+                score: 1.0,
+                bridge: false,
+                adds_query_bytes: true,
+            }
+        };
+        let spans = extract_spans(&engine, &[focus(1), focus(3)], budget);
+
+        let mut session_indices: Vec<usize> = spans
+            .iter()
+            .filter(|span| span.session_id.as_deref() == Some("S3"))
+            .map(|span| span.record_index)
+            .collect();
+        session_indices.sort_unstable();
+        session_indices.dedup();
+        // The unanchored middle turn is bridged in and both adjacent wing
+        // turns deepen the episode, so the session renders as one block.
+        assert_eq!(session_indices, vec![0, 1, 2, 3, 4]);
+        let bridged = spans
+            .iter()
+            .find(|span| span.record_index == 2)
+            .expect("gap-filled turn missing");
+        assert_eq!(bridged.text, turns[2]);
+
+        // `compose_rendered` emits `...` exactly when consecutive spans of a
+        // session sit more than one record apart: no such pair may remain.
+        for pair in session_indices.windows(2) {
+            assert_eq!(pair[1] - pair[0], 1, "a gap marker would be rendered");
+        }
+
+        // The rendered episode (header plus one line per turn) must stay
+        // within the requested budget.
+        let no_label: Option<String> = None;
+        let header = render_evidence_header(
+            "corpus/S3",
+            Some("S3"),
+            None,
+            false,
+            &count_group_labels([&no_label].into_iter()),
+        );
+        let mut rendered = header;
+        for index in session_indices {
+            let span = spans
+                .iter()
+                .find(|span| span.record_index == index)
+                .expect("selected span");
+            rendered.push_str(&span.text);
+            rendered.push('\n');
+        }
+        assert!(!rendered.contains("..."));
+        assert!(estimate_tokens(&rendered) <= budget);
     }
 
     #[test]
@@ -1561,5 +2321,333 @@ mod tests {
                 assert!(text.contains(&span.text));
             }
         }
+    }
+
+    #[test]
+    fn standard_budget_extracts_complete_dialogue_turns_in_chronological_order() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        let mut expected_texts = Vec::new();
+        for step in 0..3usize {
+            for (session, speaker) in [("S1", "Alice"), ("S2", "Sam")] {
+                let record_index = engine.records.len();
+                let needle = format!("turnneedle{record_index}");
+                let text = format!(
+                    "{speaker}: the {needle} fact is explained in a complete sentence with enough surrounding context to read naturally."
+                );
+                assert!(
+                    estimate_tokens(&text) <= 120,
+                    "test turn exceeds the intended size: {text:?}"
+                );
+                engine.append_record(RecordInput {
+                    id: format!("{session}:{}", step + 1),
+                    source: format!("memory/{session}"),
+                    timestamp_epoch: Some(record_index as i64),
+                    timestamp_label: None,
+                    session_id: Some(session.into()),
+                    text: text.clone(),
+                });
+                expected_texts.push(text);
+                let normalized_needle = needle.to_lowercase();
+                let pos = engine.records[record_index]
+                    .normalized
+                    .find(&normalized_needle)
+                    .unwrap();
+                anchors.push(SpanAnchor {
+                    record_index,
+                    normalized_start: pos,
+                    normalized_end: pos + normalized_needle.len(),
+                    score: 20.0 - record_index as f64,
+                    bridge: false,
+                    adds_query_bytes: true,
+                });
+            }
+        }
+
+        let spans = extract_spans(&engine, &anchors, 2500);
+        assert_eq!(
+            spans.len(),
+            expected_texts.len(),
+            "missing turns: {spans:?}"
+        );
+        for span in &spans {
+            let record = &engine.records[span.record_index];
+            assert_eq!(
+                (span.byte_start, span.byte_end),
+                (0, record.text.len()),
+                "turn was shredded: {:?} from {:?}",
+                span.text,
+                record.text
+            );
+            assert_eq!(span.text, expected_texts[span.record_index]);
+            assert!(
+                span.text.starts_with("Alice:") || span.text.starts_with("Sam:"),
+                "speaker prefix missing: {:?}",
+                span.text
+            );
+        }
+        let order: Vec<_> = spans.iter().map(|span| span.record_index).collect();
+        assert_eq!(
+            order,
+            vec![0, 2, 4, 1, 3, 5],
+            "groups or within-group turns are not in stream order: {order:?}"
+        );
+    }
+
+    #[test]
+    fn render_order_is_chronological_not_score_ordered() {
+        fn span(
+            record_index: usize,
+            session: &str,
+            byte_start: usize,
+            score: f64,
+        ) -> ExtractedSpan {
+            ExtractedSpan {
+                record_id: format!("{session}:{record_index}"),
+                source: format!("memory/{session}"),
+                session_id: Some(session.into()),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                record_index,
+                line_start: 1,
+                line_end: 1,
+                byte_start,
+                byte_end: byte_start + 4,
+                text: "text".into(),
+                score,
+                bridge: false,
+            }
+        }
+        let mut spans = vec![
+            span(8, "S2", 30, 100.0),
+            span(1, "S1", 40, 1.0),
+            span(3, "S1", 10, 90.0),
+            span(2, "S1", 20, 50.0),
+        ];
+        sort_spans_for_render(&mut spans);
+        let order: Vec<_> = spans
+            .iter()
+            .map(|span| (span.session_id.as_deref().unwrap(), span.record_index))
+            .collect();
+        assert_eq!(
+            order,
+            vec![("S1", 1), ("S1", 2), ("S1", 3), ("S2", 8)],
+            "render order is not grouped chronology: {order:?}"
+        );
+    }
+
+    #[test]
+    fn dialogue_turn_is_not_split_into_duplicate_spans() {
+        let text = format!(
+            "Alice: qxalpha opens the turn. {} qxomega closes it.",
+            "plain filler context ".repeat(24)
+        );
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn-1".into(),
+            source: "memory/S1".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: Some("S1".into()),
+            text: text.clone(),
+        });
+        let first = engine.records[0].normalized.find("qxalpha").unwrap();
+        let second = engine.records[0].normalized.find("qxomega").unwrap();
+        let spans = extract_spans(
+            &engine,
+            &[
+                SpanAnchor {
+                    record_index: 0,
+                    normalized_start: first,
+                    normalized_end: first + "qxalpha".len(),
+                    score: 5.0,
+                    bridge: false,
+                    adds_query_bytes: true,
+                },
+                SpanAnchor {
+                    record_index: 0,
+                    normalized_start: second,
+                    normalized_end: second + "qxomega".len(),
+                    score: 4.0,
+                    bridge: false,
+                    adds_query_bytes: false,
+                },
+            ],
+            500,
+        );
+        assert_eq!(
+            spans.len(),
+            1,
+            "one dialogue turn consumed multiple render slots: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn large_budget_dialogue_anchor_expands_to_one_contiguous_episode() {
+        let mut engine = SpanEngine::new();
+        for turn in 0..6usize {
+            engine.append_record(RecordInput {
+                id: format!("S1:{turn}"),
+                source: "memory/S1".into(),
+                timestamp_epoch: Some(turn as i64),
+                timestamp_label: None,
+                session_id: Some("S1".into()),
+                text: format!(
+                    "Alice: turn {turn} carries ordinary dialogue context and a little detail."
+                ),
+            });
+        }
+        let pos = engine.records[2].normalized.find("turn 2").unwrap();
+        let anchor = SpanAnchor {
+            record_index: 2,
+            normalized_start: pos,
+            normalized_end: pos + "turn 2".len(),
+            score: 10.0,
+            bridge: false,
+            adds_query_bytes: true,
+        };
+        let spans = extract_spans(&engine, &[anchor], 1200);
+        let mut indices: Vec<usize> = spans.iter().map(|span| span.record_index).collect();
+        indices.sort_unstable();
+        assert!(
+            indices.len() >= 3,
+            "top dialogue anchor did not expand into a local episode: {indices:?}"
+        );
+        assert!(indices.contains(&2), "episode lost its anchor: {indices:?}");
+        let width = indices.last().unwrap() - indices[0] + 1;
+        assert_eq!(
+            width,
+            indices.len(),
+            "episode is not contiguous: {indices:?}"
+        );
+
+        let tight = extract_spans(&engine, &[anchor], 500);
+        assert_eq!(
+            tight.len(),
+            1,
+            "tight budgets must not pay episode-expansion cost: {tight:?}"
+        );
+    }
+
+    #[test]
+    fn large_budget_dialogue_bridges_one_and_two_turn_gaps() {
+        let mut engine = SpanEngine::new();
+        for turn in 0..6usize {
+            engine.append_record(RecordInput {
+                id: format!("S1:{turn}"),
+                source: "memory/S1".into(),
+                timestamp_epoch: Some(turn as i64),
+                timestamp_label: None,
+                session_id: Some("S1".into()),
+                text: format!(
+                    "Alice: turn {turn} carries ordinary dialogue context and a little detail."
+                ),
+            });
+        }
+        let anchors = [1usize, 4]
+            .into_iter()
+            .map(|record_index| {
+                let needle = format!("turn {record_index}");
+                let pos = engine.records[record_index]
+                    .normalized
+                    .find(&needle)
+                    .unwrap();
+                SpanAnchor {
+                    record_index,
+                    normalized_start: pos,
+                    normalized_end: pos + needle.len(),
+                    score: 10.0,
+                    bridge: false,
+                    adds_query_bytes: true,
+                }
+            })
+            .collect::<Vec<_>>();
+        let spans = extract_spans(&engine, &anchors, 1200);
+        let indices: Vec<usize> = spans.iter().map(|span| span.record_index).collect();
+        for missing in 1..=4usize {
+            assert!(
+                indices.contains(&missing),
+                "bridge turn {missing} missing from contiguous episode: {indices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_budget_dialogue_query_evidence_can_exceed_session_cap() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        for session in 0..12usize {
+            let record_index = engine.records.len();
+            let text = format!("Alice: compact turn needle{session} evidence.");
+            engine.append_record(RecordInput {
+                id: format!("S{session}:0"),
+                source: format!("memory/S{session}"),
+                timestamp_epoch: Some(session as i64),
+                timestamp_label: None,
+                session_id: Some(format!("S{session}")),
+                text,
+            });
+            let needle = format!("needle{session}");
+            let pos = engine.records[record_index]
+                .normalized
+                .find(&needle)
+                .unwrap();
+            anchors.push(SpanAnchor {
+                record_index,
+                normalized_start: pos,
+                normalized_end: pos + needle.len(),
+                score: if session == 0 { 10.0 } else { 1.0 },
+                bridge: false,
+                adds_query_bytes: true,
+            });
+        }
+        let spans = extract_spans(&engine, &anchors, 3000);
+        let sessions: std::collections::BTreeSet<_> = spans
+            .iter()
+            .filter_map(|span| span.session_id.as_deref())
+            .collect();
+        assert!(
+            sessions.len() > 8,
+            "query-bearing multi-hop evidence remained capped at eight sessions: {sessions:?}"
+        );
+    }
+
+    #[test]
+    fn attribution_prefix_survives_when_sentence_window_has_budget() {
+        let text = concat!(
+            "Alice: the opening notes explain the surrounding context clearly. ",
+            "The qxneedle fact is here. ",
+            "Then a long trailing discussion adds plain filler words beyond the available window."
+        );
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn".into(),
+            source: "memory/S1".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: Some("S1".into()),
+            text: text.into(),
+        });
+        let pos = engine.records[0].normalized.find("qxneedle").unwrap();
+        let span = extract_one(
+            &engine,
+            SpanAnchor {
+                record_index: 0,
+                normalized_start: pos,
+                normalized_end: pos + "qxneedle".len(),
+                score: 5.0,
+                bridge: false,
+                adds_query_bytes: true,
+            },
+            34,
+        )
+        .expect("attributed turn should produce a span");
+        assert!(
+            span.text.starts_with("Alice:"),
+            "speaker attribution was dropped: {:?}",
+            span.text
+        );
+        assert!(span.text.contains("qxneedle"));
+        assert!(text.contains(&span.text));
     }
 }

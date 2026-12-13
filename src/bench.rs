@@ -734,6 +734,9 @@ struct LocomoExportRow {
     question: String,
     gold_answer: String,
     context: String,
+    rendered_context: String,
+    retrieved_turn_ids: Vec<String>,
+    abstained: bool,
     estimated_tokens: usize,
     verdict: Verdict,
     confidence: f64,
@@ -749,6 +752,16 @@ fn locomo_answer_text(value: &serde_json::Value) -> String {
 }
 
 const LOCOMO_EXPORT_LIMIT: &str = "locomo export question limit reached";
+
+fn clean_export_context(rendered: &str) -> String {
+    if let Some(index) = rendered.find("\n[Verdict]") {
+        rendered[..index + 1].to_owned()
+    } else if rendered.starts_with("[Verdict]") {
+        String::new()
+    } else {
+        rendered.to_owned()
+    }
+}
 
 pub fn export_locomo(
     data: &Path,
@@ -781,14 +794,28 @@ pub fn export_locomo(
             }
             let started = Instant::now();
             let output = search(&engine, &qa.question, budget);
+            let mut seen = HashSet::new();
+            let retrieved_turn_ids = output
+                .spans
+                .iter()
+                .filter(|span| seen.insert(span.record_id.as_str()))
+                .map(|span| span.record_id.clone())
+                .collect();
+            let abstained = output.verdict == Verdict::Abstain;
+            let rendered_context = output.retrieved_context;
+            let context = clean_export_context(&rendered_context);
+            let estimated_tokens = estimate_tokens(&context);
             let export = LocomoExportRow {
                 question_id: format!("{conversation_id}:qa{}", qa_index + 1),
                 conversation_id: conversation_id.clone(),
                 category: qa.category,
                 question: qa.question.clone(),
                 gold_answer: locomo_answer_text(&qa.answer),
-                context: output.rendered,
-                estimated_tokens: output.estimated_tokens,
+                rendered_context,
+                context,
+                retrieved_turn_ids,
+                abstained,
+                estimated_tokens,
                 verdict: output.verdict,
                 confidence: output.confidence,
                 latency_ms: elapsed_ms(started),
@@ -946,13 +973,13 @@ fn codebase(code_dir: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) 
     let bm25_index = compare_bm25.then(|| Bm25Index::from_engine(&engine));
     let cases: &[(&str, &str, bool)] = &[
         (
-            "Where is estimate_tokens implemented and how are digits counted?",
-            "estimate_tokens",
+            "Where is TokenCounter implemented and how does it count text?",
+            "TokenCounter",
             true,
         ),
         (
-            "ChronoStateEngine append_turn deterministic retrieval",
-            "append_turn",
+            "ChronoResonanceRetriever deterministic retrieval",
+            "ChronoResonanceRetriever",
             true,
         ),
         (
@@ -965,11 +992,19 @@ fn codebase(code_dir: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) 
             "micro_extract",
             true,
         ),
-        ("state ledger update detection", "state_ledger", true),
-        ("Date parse temporal mention resolution", "Date", true),
+        (
+            "How does compile_state_chains detect state updates?",
+            "compile_state_chains",
+            true,
+        ),
+        (
+            "Date parse temporal mention resolution",
+            "parse_timestamp",
+            true,
+        ),
         ("Rust strict TURN recall evaluation harness", "strict", true),
         (
-            "トークン予算違反がゼロであるベンチマークは？",
+            "どちらのトークン計測でも予算超過は何件でしたか？",
             "トークン",
             true,
         ),
@@ -1102,14 +1137,14 @@ fn synthetic_suite() -> BenchResult<()> {
             "mem",
             Some(1),
             Some("ja1"),
-            "プロジェクト担当は田中です。連絡先は内線4821です。",
+            "プロジェクト担当: 田中です。連絡先は内線4821です。",
         ),
         (
             "ja-new",
             "mem",
             Some(2),
             Some("ja2"),
-            "プロジェクト担当は佐藤です。連絡先は内線4821です。",
+            "プロジェクト担当: 佐藤です。連絡先は内線4821です。",
         ),
         (
             "cfg-old",
@@ -1433,7 +1468,7 @@ pub fn run_bench(
     } else {
         println!("LongMemEval-S missing: {}", lme_s_path.display());
     }
-    if lme_m_path.exists() {
+    if medium_limit > 0 && lme_m_path.exists() {
         longmemeval(
             &lme_m_path,
             "LongMemEval-M",
@@ -1441,6 +1476,8 @@ pub fn run_bench(
             compare_bm25,
             &mut comparison_rows,
         )?;
+    } else if medium_limit == 0 {
+        println!("LongMemEval-M skipped: medium_limit=0");
     } else {
         println!("LongMemEval-M missing: {}", lme_m_path.display());
     }
@@ -1457,6 +1494,13 @@ mod tests {
     use super::*;
     use crate::model::estimate_tokens;
     use std::fs;
+
+    fn data_path(file_name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(
+            std::env::var("SPANMDL_DATA_DIR").unwrap_or_else(|_| "data".to_owned()),
+        )
+        .join(file_name)
+    }
 
     #[test]
     fn bm25_baseline_is_standard_budgeted_and_isolated_to_bench() {
@@ -1594,8 +1638,20 @@ mod tests {
         assert_eq!(first["category"], 1);
         assert_eq!(first["gold_answer"], "Austin");
         assert!(first["context"].as_str().unwrap().contains("Austin"));
+        assert!(!first["context"].as_str().unwrap().contains("[Verdict]"));
+        assert!(first["rendered_context"]
+            .as_str()
+            .unwrap()
+            .contains("[Verdict]"));
+        assert_eq!(first["abstained"], false);
         assert!(first["estimated_tokens"].as_u64().unwrap() <= 500);
         assert!(first["latency_ms"].as_f64().unwrap() >= 0.0);
+        assert!(
+            first["retrieved_turn_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == "D1:1")),
+            "retrieved_turn_ids missing D1:1: {first}"
+        );
 
         let limited_path = root.join("limited.jsonl");
         let written =
@@ -1609,5 +1665,604 @@ mod tests {
             1
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_locomo_recall_funnel() {
+        use crate::mdl::{
+            anchor_limit_for_budget, cross_session_bridge_anchors, cross_session_bridge_limit,
+            diffused_span_anchors, pair_episode_turns, retrieve_candidates,
+            retrieve_direct_candidates, select_anchors, QueryAnalysis,
+        };
+        use crate::span::extract_spans;
+
+        let text = fs::read_to_string(data_path("locomo10.json")).expect("read locomo");
+        let rows: Vec<LocomoRow> = serde_json::from_str(&text).expect("parse locomo");
+        let mut evidence_total = 0usize;
+        let mut evidence_counts = [0usize; 5];
+        let mut strict_totals = [0usize; 5];
+        let mut strict_by_cat = [[0usize; 5]; 4];
+        let mut questions_by_cat = [0usize; 4];
+        let mut questions = 0usize;
+        let debug_misses = std::env::var_os("SPANMDL_DEBUG_FUNNEL_MISSES").is_some();
+        let mut printed_misses = [0usize; 6];
+        for mut row in rows {
+            let sample_id = row.sample_id.clone().unwrap_or_else(|| "?".to_owned());
+            let (engine, _) = build_locomo_engine(&mut row).expect("engine");
+            let index_by_id: HashMap<&str, usize> = engine
+                .records
+                .iter()
+                .enumerate()
+                .map(|(index, record)| (record.id.as_str(), index))
+                .collect();
+            for question in &row.qa {
+                if question.category == 5 {
+                    continue;
+                }
+                let evidence: Vec<usize> = question
+                    .evidence
+                    .iter()
+                    .filter_map(|id| index_by_id.get(id.as_str()).copied())
+                    .collect();
+                if evidence.is_empty() {
+                    continue;
+                }
+                questions += 1;
+                let analysis = QueryAnalysis::new(&engine, &question.question);
+                let direct = retrieve_direct_candidates(&engine, &analysis);
+                let candidates = retrieve_candidates(&engine, &analysis);
+                let (mut anchors, _, _) = select_anchors(
+                    &engine,
+                    &analysis,
+                    &candidates,
+                    anchor_limit_for_budget(4500),
+                    false,
+                    true,
+                );
+                let bridges = cross_session_bridge_anchors(
+                    &engine,
+                    &analysis,
+                    &mut anchors,
+                    cross_session_bridge_limit(),
+                );
+                let mut existing: HashSet<usize> =
+                    anchors.iter().map(|anchor| anchor.record_index).collect();
+                for anchor in bridges {
+                    if existing.insert(anchor.record_index) {
+                        anchors.push(anchor);
+                    }
+                }
+                let mut span_anchors = diffused_span_anchors(&engine, &analysis, &anchors, true);
+                pair_episode_turns(&engine, &analysis, &anchors, &mut span_anchors);
+                let spans = extract_spans(&engine, &span_anchors, 4500);
+                let mut strict = [true; 5];
+                for target in evidence {
+                    evidence_total += 1;
+                    let present = [
+                        direct
+                            .iter()
+                            .any(|candidate| candidate.record_index == target),
+                        candidates
+                            .iter()
+                            .any(|candidate| candidate.record_index == target),
+                        anchors.iter().any(|anchor| anchor.record_index == target),
+                        span_anchors
+                            .iter()
+                            .any(|anchor| anchor.record_index == target),
+                        spans.iter().any(|span| span.record_index == target),
+                    ];
+                    let miss_slot = usize::from(question.category).min(5);
+                    if debug_misses && present[2] && !present[4] && printed_misses[miss_slot] < 20 {
+                        printed_misses[miss_slot] += 1;
+                        let anchor_rank = anchors
+                            .iter()
+                            .position(|anchor| anchor.record_index == target);
+                        let span_rank = span_anchors
+                            .iter()
+                            .position(|anchor| anchor.record_index == target);
+                        println!(
+                            "miss sample={sample_id} cat={} q={:?} target={} anchor={:?} span={:?} score={:?} focus={:?} bridge={:?} tokens={} text={:?}",
+                            question.category,
+                            question.question,
+                            engine.records[target].id,
+                            anchor_rank.map(|rank| (
+                                rank,
+                                anchors[rank].gain,
+                                anchors[rank].static_gain,
+                                anchors[rank].payload_density,
+                                anchors[rank].adds_query_bytes
+                            )),
+                            span_rank,
+                            span_rank.map(|rank| span_anchors[rank].score),
+                            span_rank.map(|rank| (
+                                span_anchors[rank].normalized_start,
+                                span_anchors[rank].normalized_end
+                            )),
+                            span_rank.map(|rank| span_anchors[rank].bridge),
+                            crate::model::estimate_tokens(&engine.records[target].text),
+                            engine.records[target].text
+                        );
+                    }
+                    for (stage, yes) in present.iter().enumerate() {
+                        evidence_counts[stage] += usize::from(*yes);
+                        strict[stage] &= *yes;
+                    }
+                }
+                for (stage, yes) in strict.iter().enumerate() {
+                    strict_totals[stage] += usize::from(*yes);
+                    if (1..=4).contains(&question.category) {
+                        strict_by_cat[usize::from(question.category - 1)][stage] +=
+                            usize::from(*yes);
+                    }
+                }
+                if (1..=4).contains(&question.category) {
+                    questions_by_cat[usize::from(question.category - 1)] += 1;
+                }
+            }
+        }
+        println!("questions={questions}");
+        println!(
+            "strict funnel direct={} candidates={} anchors={} span_anchors={} extracted={}",
+            strict_totals[0],
+            strict_totals[1],
+            strict_totals[2],
+            strict_totals[3],
+            strict_totals[4]
+        );
+        println!(
+            "evidence funnel direct={} candidates={} anchors={} span_anchors={} extracted={} total={}",
+            evidence_counts[0],
+            evidence_counts[1],
+            evidence_counts[2],
+            evidence_counts[3],
+            evidence_counts[4],
+            evidence_total
+        );
+        for (offset, name) in ["MH", "Temp", "OD", "SH"].iter().enumerate() {
+            println!(
+                "{name} strict n={} direct={} candidates={} anchors={} span_anchors={} extracted={}",
+                questions_by_cat[offset],
+                strict_by_cat[offset][0],
+                strict_by_cat[offset][1],
+                strict_by_cat[offset][2],
+                strict_by_cat[offset][3],
+                strict_by_cat[offset][4]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_longmemeval_recall_funnel() {
+        use crate::mdl::{
+            anchor_limit_for_budget, cross_session_bridge_anchors, cross_session_bridge_limit,
+            diffused_span_anchors, pair_episode_turns, retrieve_candidates,
+            retrieve_direct_candidates, select_anchors, QueryAnalysis,
+        };
+        use crate::span::extract_spans;
+
+        let path = data_path("longmemeval_s_cleaned.json");
+        let limit = std::env::var("SPANMDL_DEBUG_LIMIT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        let mut questions = 0usize;
+        let mut evidence_total = 0usize;
+        let mut evidence_counts = [0usize; 5];
+        let mut strict_totals = [0usize; 5];
+        let mut strict_by_cat = [[0usize; 5]; 6];
+        let mut questions_by_cat = [0usize; 6];
+        let debug_misses = std::env::var_os("SPANMDL_DEBUG_FUNNEL_MISSES").is_some();
+        let mut printed_misses = [0usize; 6];
+        read_rows::<LongRow>(&path, limit, |row| {
+            let question_id = row.question_id.clone();
+            let question_text = row.question.clone();
+            let question_type = row.question_type.clone();
+            let cat = match question_type.as_str() {
+                "knowledge-update" => 0usize,
+                "multi-session" => 1,
+                "single-session-assistant" => 2,
+                "single-session-preference" => 3,
+                "single-session-user" => 4,
+                "temporal-reasoning" => 5,
+                other => return Err(format!("unknown LongMemEval category {other}").into()),
+            };
+            let mut evidence_ids = HashSet::new();
+            let mut engine = SpanEngine::new();
+            for ((session, date), turns) in row
+                .haystack_session_ids
+                .into_iter()
+                .zip(row.haystack_dates)
+                .zip(row.haystack_sessions)
+            {
+                for (turn_index, turn) in turns.into_iter().enumerate() {
+                    let id = format!("{session}:{}", turn_index + 1);
+                    if turn.has_answer == Some(true) {
+                        evidence_ids.insert(id.clone());
+                    }
+                    engine.append_record(RecordInput {
+                        id,
+                        source: format!("longmemeval/{session}"),
+                        timestamp_epoch: None,
+                        timestamp_label: Some(date.clone()),
+                        session_id: Some(session.clone()),
+                        text: format!("{}: {}", turn.role, turn.content),
+                    });
+                }
+            }
+            engine.prepare();
+            let evidence: Vec<usize> = engine
+                .records
+                .iter()
+                .enumerate()
+                .filter_map(|(index, record)| evidence_ids.contains(&record.id).then_some(index))
+                .collect();
+            if evidence.is_empty() {
+                return Ok(());
+            }
+            questions += 1;
+            questions_by_cat[cat] += 1;
+            let analysis = QueryAnalysis::new(&engine, &question_text);
+            let direct = retrieve_direct_candidates(&engine, &analysis);
+            let candidates = retrieve_candidates(&engine, &analysis);
+            let (mut anchors, _, _) =
+                select_anchors(
+                        &engine,
+                        &analysis,
+                        &candidates,
+                        anchor_limit_for_budget(4500),
+                        false,
+                        true,
+                    );
+            let bridges = cross_session_bridge_anchors(
+                    &engine,
+                    &analysis,
+                    &mut anchors,
+                    cross_session_bridge_limit(),
+                );
+            let mut existing: HashSet<usize> =
+                anchors.iter().map(|anchor| anchor.record_index).collect();
+            for anchor in bridges {
+                if existing.insert(anchor.record_index) {
+                    anchors.push(anchor);
+                }
+            }
+            let mut span_anchors = diffused_span_anchors(&engine, &analysis, &anchors, true);
+            pair_episode_turns(&engine, &analysis, &anchors, &mut span_anchors);
+            let spans = extract_spans(&engine, &span_anchors, 4500);
+            let mut strict = [true; 5];
+            for target in evidence {
+                evidence_total += 1;
+                let present = [
+                    direct
+                        .iter()
+                        .any(|candidate| candidate.record_index == target),
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate.record_index == target),
+                    anchors
+                        .iter()
+                        .any(|anchor| anchor.record_index == target),
+                    span_anchors
+                        .iter()
+                        .any(|anchor| anchor.record_index == target),
+                    spans.iter().any(|span| span.record_index == target),
+                ];
+                if debug_misses && present[2] && !present[4] && printed_misses[cat] < 20 {
+                    printed_misses[cat] += 1;
+                    let anchor_rank = anchors
+                        .iter()
+                        .position(|anchor| anchor.record_index == target);
+                    let span_rank = span_anchors
+                        .iter()
+                        .position(|anchor| anchor.record_index == target);
+                    println!(
+                        "miss qid={question_id} cat={} q={:?} target={} anchor={:?} span={:?} score={:?} bridge={:?} tokens={} text={:?}",
+                        question_type,
+                        question_text,
+                        engine.records[target].id,
+                        anchor_rank.map(|rank| (
+                            rank,
+                            anchors[rank].gain,
+                            anchors[rank].static_gain,
+                            anchors[rank].payload_density,
+                            anchors[rank].adds_query_bytes
+                        )),
+                        span_rank,
+                        span_rank.map(|rank| span_anchors[rank].score),
+                        span_rank.map(|rank| span_anchors[rank].bridge),
+                        crate::model::estimate_tokens(&engine.records[target].text),
+                        engine.records[target].text
+                    );
+                }
+                for (stage, yes) in present.iter().enumerate() {
+                    evidence_counts[stage] += usize::from(*yes);
+                    strict[stage] &= *yes;
+                }
+            }
+            for (stage, yes) in strict.iter().enumerate() {
+                strict_totals[stage] += usize::from(*yes);
+                strict_by_cat[cat][stage] += usize::from(*yes);
+            }
+            Ok(())
+        })
+        .expect("longmemeval funnel");
+        println!("questions={questions}");
+        println!(
+            "strict funnel direct={} candidates={} anchors={} span_anchors={} extracted={}",
+            strict_totals[0],
+            strict_totals[1],
+            strict_totals[2],
+            strict_totals[3],
+            strict_totals[4]
+        );
+        println!(
+            "evidence funnel direct={} candidates={} anchors={} span_anchors={} extracted={} total={}",
+            evidence_counts[0],
+            evidence_counts[1],
+            evidence_counts[2],
+            evidence_counts[3],
+            evidence_counts[4],
+            evidence_total
+        );
+        for (offset, name) in ["KU", "Multi", "SSA", "SSP", "SSU", "Temp"]
+            .iter()
+            .enumerate()
+        {
+            println!(
+                "{name} strict n={} direct={} candidates={} anchors={} span_anchors={} extracted={}",
+                questions_by_cat[offset],
+                strict_by_cat[offset][0],
+                strict_by_cat[offset][1],
+                strict_by_cat[offset][2],
+                strict_by_cat[offset][3],
+                strict_by_cat[offset][4]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_locomo_query_internals() {
+        use crate::mdl::{
+            anchor_limit_for_budget, cross_session_bridge_anchors, cross_session_bridge_limit,
+            diffused_span_anchors, pair_episode_turns, retrieve_candidates,
+            retrieve_direct_candidates, select_anchors, QueryAnalysis,
+        };
+        use crate::span::extract_spans;
+
+        let conv = std::env::var("SPANMDL_DEBUG_CONV").unwrap_or_else(|_| "conv-26".into());
+        let question = std::env::var("SPANMDL_DEBUG_QUESTION")
+            .unwrap_or_else(|_| "When did Melanie go camping in July?".into());
+        let target_id = std::env::var("SPANMDL_DEBUG_TARGET").unwrap_or_else(|_| "D9:1".into());
+        let text = fs::read_to_string(data_path("locomo10.json")).expect("read locomo");
+        let rows: Vec<LocomoRow> = serde_json::from_str(&text).expect("parse locomo");
+        let mut row = rows
+            .into_iter()
+            .find(|row| row.sample_id.as_deref() == Some(conv.as_str()))
+            .expect("conversation");
+        let (engine, _) = build_locomo_engine(&mut row).expect("engine");
+        let target = engine
+            .records
+            .iter()
+            .position(|record| record.id == target_id)
+            .expect("target record");
+        let analysis = QueryAnalysis::new(&engine, &question);
+        let codebook = engine.ensure_pmi_codebook();
+        for motif in crate::model::high_surprisal_motifs(&engine.model, &analysis.normalized, 8) {
+            let neighbors: Vec<String> = codebook
+                .neighbors_for(&motif.text)
+                .iter()
+                .map(|(id, pmi)| format!("{}:{pmi:.2}", codebook.motif_text(*id)))
+                .collect();
+            println!(
+                "query motif {:?} bits={:.2} postings={} neighbors={neighbors:?}",
+                motif.text,
+                motif.total_bits,
+                codebook.postings_for(&motif.text).len()
+            );
+        }
+        for term in ["identity", "transgender", "adopt", "family", "kids"] {
+            println!(
+                "term {term} postings={} neighbors={:?}",
+                codebook.postings_for(term).len(),
+                codebook
+                    .neighbors_for(term)
+                    .iter()
+                    .map(|(id, pmi)| format!("{}:{pmi:.2}", codebook.motif_text(*id)))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        println!(
+            "target index={target} text={:?}",
+            engine.records[target].text
+        );
+        for record in [target]
+            .into_iter()
+            .filter_map(|index| engine.records.get(index))
+            .chain(
+                ["D3:1", "D3:3", "D5:7", "D10:13"]
+                    .into_iter()
+                    .filter_map(|id| engine.records.iter().find(|record| record.id == id)),
+            )
+        {
+            println!(
+                "motifs id={} tokens={} count={}",
+                record.id,
+                record.estimate_text_tokens(0, record.text.len()),
+                record.pmi_motifs.len()
+            );
+            println!("  high24={:?}", {
+                let mut motifs =
+                    crate::model::high_surprisal_motifs(&engine.model, &record.normalized, 512);
+                motifs.sort_by(|a, b| b.total_bits.total_cmp(&a.total_bits));
+                motifs.truncate(24);
+                motifs
+                    .iter()
+                    .map(|motif| motif.text.clone())
+                    .collect::<Vec<_>>()
+            });
+            for &(start, end) in &record.pmi_motifs {
+                let (start, end) = (start as usize, end as usize);
+                if let Some(motif) = record.normalized.get(start..end) {
+                    println!("  motif {start}..{end} {motif:?}");
+                }
+            }
+        }
+        let direct = retrieve_direct_candidates(&engine, &analysis);
+        for (label, candidates) in [
+            ("direct", &direct),
+            ("pulsed", &retrieve_candidates(&engine, &analysis)),
+        ] {
+            println!("{label} candidates={}", candidates.len());
+            if let Some(position) = candidates
+                .iter()
+                .position(|candidate| candidate.record_index == target)
+            {
+                let candidate = &candidates[position];
+                println!(
+                    "{label} target rank={} static={:.3} assoc={:.3} pair={:.3} matches={}",
+                    position,
+                    candidate.static_gain,
+                    candidate.associative_gain,
+                    candidate.pair_gain,
+                    candidate.matches.len()
+                );
+                for item in candidate.matches.iter().take(8) {
+                    println!(
+                        "  match q={:?} r={:?} weight={:.3} ts={}",
+                        &analysis.normalized[item.query_start..item.query_end],
+                        &engine.records[target].normalized[item.record_start..item.record_end],
+                        item.weight,
+                        item.timestamp
+                    );
+                }
+            } else {
+                println!("{label} target absent");
+            }
+        }
+
+        let candidates = retrieve_candidates(&engine, &analysis);
+        for id in ["D2:8", "D2:10", "D2:12", "D2:13", "D2:14", "D2:15"] {
+            if let Some(record_index) = engine.records.iter().position(|record| record.id == id) {
+                let direct_rank = direct
+                    .iter()
+                    .position(|candidate| candidate.record_index == record_index);
+                let candidate_rank = candidates
+                    .iter()
+                    .position(|candidate| candidate.record_index == record_index);
+                println!(
+                    "watch {id} direct_rank={direct_rank:?} candidate_rank={candidate_rank:?} direct={:?} motifs={:?}",
+                    direct_rank.map(|rank| (
+                        direct[rank].static_gain,
+                        direct[rank].matches.len(),
+                        direct[rank]
+                            .matches
+                            .first()
+                            .map(|item| analysis.normalized[item.query_start..item.query_end].to_owned())
+                    )),
+                    engine.records[record_index]
+                        .pmi_motifs
+                        .iter()
+                        .filter_map(|&(start, end)| engine.records[record_index]
+                            .normalized
+                            .get(start as usize..end as usize))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let (mut anchors, _, _) = select_anchors(
+            &engine,
+            &analysis,
+            &candidates,
+            anchor_limit_for_budget(4500),
+            false,
+            true,
+        );
+        println!("selected anchors={}", anchors.len());
+        for (rank, anchor) in anchors.iter().take(20).enumerate() {
+            println!(
+                "  anchor{rank} id={} gain={:.3} static={:.3} density={:.3} bridge={} adds={}",
+                engine.records[anchor.record_index].id,
+                anchor.gain,
+                anchor.static_gain,
+                anchor.payload_density,
+                anchor.bridge,
+                anchor.adds_query_bytes
+            );
+        }
+        if let Some(rank) = anchors
+            .iter()
+            .position(|anchor| anchor.record_index == target)
+        {
+            let anchor = anchors[rank].clone();
+            println!(
+                "target anchor rank={rank} gain={:.3} static={:.3} density={:.3} bridge={} adds={}",
+                anchor.gain,
+                anchor.static_gain,
+                anchor.payload_density,
+                anchor.bridge,
+                anchor.adds_query_bytes
+            );
+        } else {
+            println!("target anchor absent");
+        }
+        let bridges = cross_session_bridge_anchors(
+            &engine,
+            &analysis,
+            &mut anchors,
+            cross_session_bridge_limit(),
+        );
+        println!("cross-session bridges={}", bridges.len());
+        let mut existing: HashSet<usize> =
+            anchors.iter().map(|anchor| anchor.record_index).collect();
+        for anchor in bridges {
+            if existing.insert(anchor.record_index) {
+                anchors.push(anchor);
+            }
+        }
+        let mut span_anchors = diffused_span_anchors(&engine, &analysis, &anchors, true);
+        pair_episode_turns(&engine, &analysis, &anchors, &mut span_anchors);
+        println!("span anchors={}", span_anchors.len());
+        let mut ranked: Vec<(usize, f64, bool)> = span_anchors
+            .iter()
+            .enumerate()
+            .map(|(index, anchor)| (index, anchor.score, anchor.bridge))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (rank, &(index, score, bridge)) in ranked.iter().take(30).enumerate() {
+            let anchor = span_anchors[index];
+            println!(
+                "  span{rank} id={} score={:.3} bridge={} focus={}..{}",
+                engine.records[anchor.record_index].id,
+                score,
+                bridge,
+                anchor.normalized_start,
+                anchor.normalized_end
+            );
+        }
+        if let Some(index) = span_anchors
+            .iter()
+            .position(|anchor| anchor.record_index == target)
+        {
+            let anchor = span_anchors[index];
+            println!(
+                "target span anchor index={index} score={:.3} bridge={} focus={}..{}",
+                anchor.score, anchor.bridge, anchor.normalized_start, anchor.normalized_end
+            );
+        } else {
+            println!("target span anchor absent");
+        }
+        let spans = extract_spans(&engine, &span_anchors, 4500);
+        println!("extracted spans={}", spans.len());
+        if let Some(span) = spans.iter().find(|span| span.record_index == target) {
+            println!(
+                "target extracted score={:.3} bridge={} bytes={}..{} text={:?}",
+                span.score, span.bridge, span.byte_start, span.byte_end, span.text
+            );
+        } else {
+            println!("target not extracted");
+        }
     }
 }

@@ -39,6 +39,37 @@ fn byte_len_for_chars(text: &str, chars: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+fn word_boundary_safe_prefix_chars(a: &str, b: &str, mut prefix_chars: usize) -> usize {
+    if prefix_chars == 0 {
+        return 0;
+    }
+    let prefix_bytes_a = byte_len_for_chars(a, prefix_chars);
+    let prefix_bytes_b = byte_len_for_chars(b, prefix_chars);
+    let prefix_ends_alphanumeric = a[..prefix_bytes_a]
+        .chars()
+        .last()
+        .is_some_and(char::is_alphanumeric);
+    let continues_alphanumeric = a[prefix_bytes_a..]
+        .chars()
+        .next()
+        .is_some_and(char::is_alphanumeric)
+        || b[prefix_bytes_b..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+    if !prefix_ends_alphanumeric || !continues_alphanumeric {
+        return prefix_chars;
+    }
+    while prefix_chars > 0 {
+        let end = byte_len_for_chars(a, prefix_chars);
+        if !a[..end].chars().last().is_some_and(char::is_alphanumeric) {
+            break;
+        }
+        prefix_chars -= 1;
+    }
+    prefix_chars
+}
+
 fn trim_snippet(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
@@ -188,13 +219,29 @@ pub fn detect_state_diffs(
             {
                 continue;
             }
-            let prefix_chars = common_prefix_chars(&a.line, &b.line);
+            let mut prefix_chars = word_boundary_safe_prefix_chars(
+                &a.line,
+                &b.line,
+                common_prefix_chars(&a.line, &b.line),
+            );
             if prefix_chars < 8 {
                 continue;
             }
-            let prefix_bytes_a = byte_len_for_chars(&a.line, prefix_chars);
-            let prefix_bytes_b = byte_len_for_chars(&b.line, prefix_chars);
-            let prefix = &a.line[..prefix_bytes_a];
+            let mut prefix_bytes_a = byte_len_for_chars(&a.line, prefix_chars);
+            let mut prefix_bytes_b = byte_len_for_chars(&b.line, prefix_chars);
+            let mut prefix = &a.line[..prefix_bytes_a];
+            if let Some(colon_byte) = prefix.find(": ") {
+                let post_colon = &prefix[colon_byte + 2..];
+                if !post_colon.is_empty() && post_colon.chars().count() < 10 {
+                    prefix_chars = prefix[..colon_byte + 2].chars().count();
+                    if prefix_chars < 8 {
+                        continue;
+                    }
+                    prefix_bytes_a = byte_len_for_chars(&a.line, prefix_chars);
+                    prefix_bytes_b = byte_len_for_chars(&b.line, prefix_chars);
+                    prefix = &a.line[..prefix_bytes_a];
+                }
+            }
             if prefix
                 .chars()
                 .all(|c| c.is_ascii_whitespace() || c.is_ascii_punctuation())
@@ -332,6 +379,73 @@ mod tests {
         assert!(!diffs.is_empty());
         assert!(diffs[0].earlier_text.contains("Austin"));
         assert!(diffs[0].later_text.contains("Seattle"));
+    }
+
+    #[test]
+    fn shared_dialogue_word_stem_does_not_create_false_fork() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(1),
+            Some(2),
+            "Nate: Sorry, I forgot to bring the drinks.",
+            "Nate: Sounds like a good plan.",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "What did Nate say?", &active);
+        assert!(
+            diffs.is_empty(),
+            "shared dialogue stem emitted a false fork: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn punctuation_bounded_japanese_assignment_fork_is_detected() {
+        let mut engine = SpanEngine::new();
+        append_pair(
+            &mut engine,
+            Some(1),
+            Some(2),
+            "プロジェクト担当: 田中です。連絡先は内線4821です。",
+            "プロジェクト担当: 佐藤です。連絡先は内線4821です。",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&engine, "プロジェクト担当は誰ですか？", &active);
+        assert!(!diffs.is_empty());
+        assert!(diffs[0].earlier_text.contains("田中"));
+        assert!(diffs[0].later_text.contains("佐藤"));
+    }
+
+    #[test]
+    fn speaker_colon_dialogue_guard_requires_substantive_shared_content() {
+        let mut dialogue_engine = SpanEngine::new();
+        append_pair(
+            &mut dialogue_engine,
+            Some(1),
+            Some(2),
+            "John: We had a blast",
+            "John: We went camping",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&dialogue_engine, "What did John say?", &active);
+        assert!(
+            diffs.is_empty(),
+            "short shared dialogue content emitted a false fork: {diffs:?}"
+        );
+
+        let mut assignment_engine = SpanEngine::new();
+        append_pair(
+            &mut assignment_engine,
+            Some(1),
+            Some(2),
+            "プロジェクト担当: 田中",
+            "プロジェクト担当: 佐藤",
+        );
+        let active = HashSet::from([0, 1]);
+        let diffs = detect_state_diffs(&assignment_engine, "プロジェクト担当は誰ですか？", &active);
+        assert!(!diffs.is_empty());
+        assert!(diffs[0].earlier_text.contains("田中"));
+        assert!(diffs[0].later_text.contains("佐藤"));
     }
 
     #[test]
