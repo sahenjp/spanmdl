@@ -58,6 +58,7 @@ fn rarity_copy_cost(df: usize, record_count: usize) -> f64 {
 const CHANNEL_CAPACITY_CORPUS_FLOOR: usize = 16;
 const DEFAULT_CHANNEL_CAP_SCALE: f64 = 2.5;
 const DEFAULT_UBIQUITOUS_DF_RATE: f64 = 0.22;
+const BRIDGE_PIVOT_UBIQUITOUS_DF_RATE: f64 = 0.12;
 
 fn tuned_f64(name: &str, default: f64) -> f64 {
     std::env::var(name)
@@ -2041,7 +2042,7 @@ fn push_bridge_string(
 ) {
     if score < 2.35
         || query.contains(text)
-        || motif_is_ubiquitous(engine, text)
+        || bridge_pivot_is_ubiquitous(engine, text)
         || !seen.insert(text.to_owned())
     {
         return;
@@ -2238,7 +2239,7 @@ fn primary_bridge_motifs(
         };
         if motif.is_empty()
             || analysis.normalized.contains(motif)
-            || motif_is_ubiquitous(engine, motif)
+            || bridge_pivot_is_ubiquitous(engine, motif)
         {
             continue;
         }
@@ -2337,6 +2338,24 @@ fn motif_is_ubiquitous(engine: &SpanEngine, motif: &str) -> bool {
     engine.record_count() >= CHANNEL_CAPACITY_CORPUS_FLOOR
         && motif_seed_df_rate(engine, motif)
             .is_some_and(|(df, df_rate)| statistically_ubiquitous(df, df_rate))
+}
+
+fn bridge_pivot_is_ubiquitous(engine: &SpanEngine, motif: &str) -> bool {
+    let record_count = engine.record_count();
+    if record_count < CHANNEL_CAPACITY_CORPUS_FLOOR {
+        return false;
+    }
+    let max_rare_df = (record_count as f64 * BRIDGE_PIVOT_UBIQUITOUS_DF_RATE).floor() as usize;
+    let mut df = 0usize;
+    for record in &engine.records {
+        if record.normalized.contains(motif) {
+            df += 1;
+            if df > max_rare_df {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn posting_df_rate_is_ubiquitous(engine: &SpanEngine, df: usize) -> bool {
@@ -5555,6 +5574,36 @@ mod tests {
             "bridge leaked back into the primary session: {bridges:?}"
         );
     }
+
+    #[test]
+    fn bridge_pivots_use_stricter_df_selectivity() {
+        let mut engine = SpanEngine::new();
+        for index in 0..16 {
+            let token = match index {
+                0 => "ubiqzx rarezx comxmon",
+                1 => "ubiqzx computer",
+                2 => "ubiqzx monitor",
+                _ => "ordinary filler",
+            };
+            engine.append_record(RecordInput {
+                id: format!("r{index}"),
+                source: "memory".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some(format!("s{index}")),
+                text: format!("{token} workload note {index}"),
+            });
+        }
+
+        assert_eq!(engine.record_count(), 16);
+        assert!(bridge_pivot_is_ubiquitous(&engine, "ubiqzx"));
+        assert!(!bridge_pivot_is_ubiquitous(&engine, "rarezx"));
+        assert!(!motif_is_ubiquitous(&engine, "ubiqzx"));
+        let (_, comxmon_seed_rate) = motif_seed_df_rate(&engine, "comxmon").expect("comxmon seed");
+        assert!(comxmon_seed_rate > BRIDGE_PIVOT_UBIQUITOUS_DF_RATE);
+        assert!(!bridge_pivot_is_ubiquitous(&engine, "comxmon"));
+    }
+
     #[test]
     fn bridge_boosts_low_gain_instances_sharing_rare_payload() {
         let mut engine = SpanEngine::new();

@@ -1178,15 +1178,24 @@ impl EpisodePacker<'_> {
                     if *self.remaining <= 40 {
                         break;
                     }
-                    // Episode depth is bounded: residual budget may round a
-                    // window into an up-to-seven-turn scene, but must not keep
-                    // walking an entire session and crowd out independent
-                    // evidence. Gap filling above is exempt because it removes
-                    // an existing discontinuity between selected evidence.
-                    if max_index - min_index + 1 >= 7 {
+                    // Beyond seven turns, only grow right to include a reply.
+                    let length = max_index - min_index + 1;
+                    let right = max_index + 1;
+                    let left = min_index.saturating_sub(1);
+                    let candidates = [right, left];
+                    let candidates = if length < 7 {
+                        &candidates[..]
+                    } else if length < 9
+                        && self
+                            .engine
+                            .record(max_index)
+                            .is_some_and(|record| record.text.contains('?'))
+                    {
+                        &candidates[..1]
+                    } else {
                         continue;
-                    }
-                    for candidate in [max_index + 1, min_index.saturating_sub(1)] {
+                    };
+                    for &candidate in candidates {
                         if self.insert_complete_record(candidate, *score, key) {
                             grew = true;
                             break;
@@ -1473,7 +1482,7 @@ pub(crate) fn extract_spans_with_budgets(
     let corroborated_bridge_posterior = std::env::var("SPANMDL_TUNE_CORROBORATED_POSTERIOR")
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(0.45);
+        .unwrap_or(0.60);
     let independent_bridge_posterior = std::env::var("SPANMDL_TUNE_INDEPENDENT_POSTERIOR")
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
@@ -2527,6 +2536,42 @@ mod tests {
             1,
             "tight budgets must not pay episode-expansion cost: {tight:?}"
         );
+    }
+
+    #[test]
+    fn boundary_questions_extend_an_episode_through_the_reply() {
+        for (questions, expected_len) in [(6..6, 7), (6..7, 8), (6..12, 9)] {
+            let mut engine = SpanEngine::new();
+            for turn in 0..12 {
+                let ending = if questions.contains(&turn) {
+                    "? That might make a difference."
+                } else {
+                    "."
+                };
+                engine.append_record(RecordInput {
+                    id: format!("S1:{turn}"),
+                    source: "memory/S1".into(),
+                    timestamp_epoch: None,
+                    timestamp_label: None,
+                    session_id: Some("S1".into()),
+                    text: format!("Dialogue turn {turn}{ending}"),
+                });
+            }
+            let anchor = SpanAnchor {
+                record_index: 0,
+                normalized_start: 0,
+                normalized_end: 1,
+                score: 10.0,
+                bridge: false,
+                adds_query_bytes: true,
+            };
+            let mut indices: Vec<_> = extract_spans(&engine, &[anchor], 1200)
+                .iter()
+                .map(|span| span.record_index)
+                .collect();
+            indices.sort_unstable();
+            assert_eq!(indices, (0..expected_len).collect::<Vec<_>>());
+        }
     }
 
     #[test]
