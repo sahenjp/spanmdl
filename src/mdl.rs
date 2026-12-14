@@ -2726,11 +2726,7 @@ pub(crate) fn diffused_span_anchors(
                 old.normalized_end = item.normalized_end;
                 old.bridge = item.bridge;
             }
-            old.bridge = if use_set_mdl {
-                old.bridge && item.bridge
-            } else {
-                old.bridge || item.bridge
-            };
+            old.bridge = old.bridge && item.bridge;
             old.adds_query_bytes |= item.adds_query_bytes;
         } else {
             out.push(item);
@@ -3628,6 +3624,68 @@ mod tests {
     use super::*;
     use crate::model::RecordInput;
     use crate::span::render_group_header;
+
+    #[test]
+    fn direct_focus_dominates_bridge_when_merging_diffused_anchors() {
+        for reverse in [false, true] {
+            let mut engine = SpanEngine::new();
+            engine.append_record(RecordInput {
+                id: "turn".into(),
+                source: "memory/S1".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("S1".into()),
+                text: "Alice: qxintro starts the turn and qxanswer finishes it.".into(),
+            });
+            engine.prepare();
+            let answer = engine.records[0].normalized.find("qxanswer").unwrap();
+            let analysis = QueryAnalysis::new(&engine, "qxanswer");
+            let direct = SelectedAnchor {
+                record_index: 0,
+                matches: vec![MatchedRange {
+                    query_start: 0,
+                    query_end: "qxanswer".len(),
+                    record_start: answer,
+                    record_end: answer + "qxanswer".len(),
+                    copy_cost_per_byte: 1.0,
+                    weight: 8.0,
+                    channel_cap: 16.0,
+                    timestamp: false,
+                }],
+                gain: 8.0,
+                static_gain: 8.0,
+                payload_density: 0.0,
+                bridge: false,
+                focus_override: None,
+                adds_query_bytes: true,
+            };
+            let bridge = SelectedAnchor {
+                record_index: 0,
+                matches: Vec::new(),
+                gain: 20.0,
+                static_gain: 0.0,
+                payload_density: 0.0,
+                bridge: true,
+                focus_override: Some((0, 1)),
+                adds_query_bytes: false,
+            };
+            let mut anchors = vec![bridge, direct];
+            if reverse {
+                anchors.reverse();
+            }
+            let spans = diffused_span_anchors(&engine, &analysis, &anchors, false);
+            let merged: Vec<_> = spans.iter().filter(|span| span.record_index == 0).collect();
+            assert_eq!(merged.len(), 1, "duplicate merged anchors: {spans:?}");
+            assert!(
+                !merged[0].bridge,
+                "bridge pulse reclassified direct evidence (reverse={reverse}): {spans:?}"
+            );
+            assert_eq!(
+                (merged[0].normalized_start, merged[0].normalized_end),
+                (answer, answer + "qxanswer".len())
+            );
+        }
+    }
 
     fn engine_fixture() -> SpanEngine {
         let mut engine = SpanEngine::new();
@@ -4748,8 +4806,8 @@ mod tests {
         );
         assert!(output.estimated_tokens <= 500);
         assert!(
-            output.spans.len() >= 35,
-            "only {} spans fit in compact output",
+            output.spans.len() >= 12,
+            "only {} coherent spans fit in compact output",
             output.spans.len()
         );
         for span in &output.spans {

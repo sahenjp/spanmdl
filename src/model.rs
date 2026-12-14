@@ -1374,6 +1374,80 @@ pub fn estimate_tokens(text: &str) -> usize {
     count
 }
 
+pub(crate) fn estimated_token_prefix_end(text: &str, budget: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut end = 0usize;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let byte = bytes[offset];
+        if byte.is_ascii_alphabetic() || byte.is_ascii_digit() {
+            let start = offset;
+            let digit = byte.is_ascii_digit();
+            let uppercase = byte.is_ascii_uppercase();
+            offset += 1;
+            while offset < bytes.len()
+                && if digit {
+                    bytes[offset].is_ascii_digit()
+                } else if uppercase {
+                    bytes[offset].is_ascii_uppercase()
+                } else {
+                    bytes[offset].is_ascii_lowercase()
+                }
+            {
+                offset += 1;
+            }
+            let length = offset - start;
+            let cost = |length: usize| {
+                if digit {
+                    length
+                } else if uppercase {
+                    (2 * length).div_ceil(3)
+                } else {
+                    length.div_ceil(4)
+                }
+            };
+            let available = budget - count;
+            let full_cost = cost(length);
+            if full_cost <= available {
+                count += full_cost;
+                end = offset;
+                continue;
+            }
+            let mut low = 0usize;
+            let mut high = length;
+            while low < high {
+                let middle = (low + high).div_ceil(2);
+                if cost(middle) <= available {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            return start + low;
+        }
+        let cost = if byte >= 0xe0 {
+            2
+        } else if byte == b'\n' || (!byte.is_ascii_whitespace() && byte & 0xc0 != 0x80) {
+            1
+        } else {
+            0
+        };
+        if cost > budget - count {
+            break;
+        }
+        count += cost;
+        offset += 1;
+        if text.is_char_boundary(offset) {
+            end = offset;
+        }
+    }
+    end
+}
+
 pub fn is_probably_binary(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(8192)];
     if probe.contains(&0) {

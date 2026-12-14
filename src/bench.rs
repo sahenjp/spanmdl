@@ -1,7 +1,9 @@
 use crate::abstain::Verdict;
 use crate::cli::ingest_paths_with_skip;
 use crate::mdl::search;
-use crate::model::{estimate_tokens, normalize_text, Record, RecordInput, SpanEngine};
+use crate::model::{
+    estimate_tokens, estimated_token_prefix_end, normalize_text, Record, RecordInput, SpanEngine,
+};
 use serde::de::{DeserializeOwned, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer as _, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -152,9 +154,50 @@ fn rate(numerator: f64, denominator: usize) -> f64 {
 }
 
 #[derive(Default)]
+struct Containment {
+    hits: usize,
+    eligible: usize,
+    missing: usize,
+}
+
+impl Containment {
+    fn observe<T: AsRef<str>>(
+        &mut self,
+        answer: &serde_json::Value,
+        mut excerpts: impl Iterator<Item = T>,
+    ) {
+        let gold = match answer {
+            serde_json::Value::String(s) => s.trim().to_owned(),
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => answer.to_string(),
+            _ => String::new(),
+        };
+        if gold.is_empty() {
+            self.missing += 1;
+            return;
+        }
+        self.eligible += 1;
+        self.hits += usize::from(excerpts.any(|text| text.as_ref().contains(&gold)));
+    }
+
+    fn print(&self, method: &str) {
+        let ratio = if self.eligible == 0 {
+            "N/A".to_owned()
+        } else {
+            format!("{:.4}", self.hits as f64 / self.eligible as f64)
+        };
+        println!(
+            "  {method} literal gold containment={ratio} ({}/{}) | missing gold={}",
+            self.hits, self.eligible, self.missing
+        );
+    }
+}
+
+#[derive(Default)]
 struct Measurements {
     latencies: Vec<f64>,
     recall: Recall,
+    visible: Containment,
+    retrieved: Containment,
     categories: std::collections::BTreeMap<&'static str, Recall>,
     violations: usize,
     verbatim: usize,
@@ -163,11 +206,30 @@ struct Measurements {
 }
 
 impl Measurements {
+    fn observe_containment(
+        &mut self,
+        answer: &serde_json::Value,
+        output: &crate::mdl::SearchOutput,
+    ) {
+        self.retrieved
+            .observe(answer, output.spans.iter().map(|span| span.text.as_str()));
+        self.visible.observe(
+            answer,
+            output
+                .spans
+                .iter()
+                .filter(|_| output.verdict != Verdict::Abstain)
+                .map(|span| crate::span::rendered_span_text(span, output.budget_tokens)),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &mut self,
         engine: &SpanEngine,
         budget: usize,
         question: &str,
+        answer: &serde_json::Value,
         category: &'static str,
         evidence: &HashSet<String>,
         evidence_sessions: &HashSet<String>,
@@ -185,6 +247,7 @@ impl Measurements {
                 self.verbatim += 1;
             }
         }
+        self.observe_containment(answer, &output);
         self.recall.observe(&output, evidence, evidence_sessions);
         self.categories
             .entry(category)
@@ -204,6 +267,8 @@ impl Measurements {
         for (category, recall) in &self.categories {
             recall.print(category);
         }
+        self.visible.print("spanmdl visible excerpt");
+        self.retrieved.print("spanmdl retrieved span");
         report_latency("query", &self.latencies);
         println!(
             "  budget violations={} | largest rendered context={} tokens | verbatim spans={}/{}",
@@ -258,6 +323,7 @@ impl IndexMeasurements {
 
 struct Bm25Document<'a> {
     record: &'a Record,
+    text: &'a str,
     token_len: usize,
 }
 
@@ -285,66 +351,54 @@ fn bm25_terms(text: &str) -> Vec<String> {
     terms
 }
 
-fn floor_char_boundary(text: &str, mut byte: usize) -> usize {
-    byte = byte.min(text.len());
-    while byte > 0 && !text.is_char_boundary(byte) {
-        byte -= 1;
-    }
-    byte
-}
-
 fn truncated_to_estimated_tokens(text: &str, budget: usize) -> String {
-    if budget == 0 || text.is_empty() {
-        return String::new();
-    }
-    if estimate_tokens(text) <= budget {
-        return text.to_owned();
-    }
-    let mut end = floor_char_boundary(text, text.len().min(budget.saturating_mul(4) + 16));
-    while end > 0 {
-        let candidate = &text[..end];
-        let tokens = estimate_tokens(candidate);
-        if tokens <= budget {
-            return candidate.to_owned();
-        }
-        let excess = tokens - budget;
-        let trim = excess.max(1);
-        let next = end.saturating_sub(trim);
-        end = floor_char_boundary(text, next);
-        if end == 0 {
-            break;
-        }
-    }
-    String::new()
+    text[..estimated_token_prefix_end(text, budget)].to_owned()
 }
 
 impl<'a> Bm25Index<'a> {
     fn from_engine(engine: &'a SpanEngine) -> Self {
+        Self::build(engine, false)
+    }
+
+    fn build(engine: &'a SpanEngine, sentences: bool) -> Self {
         let mut docs = Vec::with_capacity(engine.records.len());
         let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
         let mut total_len = 0usize;
         let mut memory_bytes = engine.records.len() * 96;
-        for (doc_index, record) in engine.records.iter().enumerate() {
-            let terms = bm25_terms(&record.text);
-            let token_len = terms.len();
-            total_len += token_len;
-            memory_bytes += record.text.len()
-                + record.id.len()
-                + record.source.len()
-                + record.session_id.as_deref().map(str::len).unwrap_or(0)
-                + 16;
-            let mut frequencies: HashMap<String, u32> = HashMap::new();
-            for term in terms {
-                *frequencies.entry(term).or_insert(0) += 1;
+        for record in &engine.records {
+            for text in record.text.split_inclusive(|c| {
+                sentences && matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n')
+            }) {
+                let text = if sentences { text.trim() } else { text };
+                if text.is_empty() {
+                    continue;
+                }
+                let doc_index = docs.len();
+                let terms = bm25_terms(text);
+                let token_len = terms.len();
+                total_len += token_len;
+                memory_bytes += text.len()
+                    + record.id.len()
+                    + record.source.len()
+                    + record.session_id.as_deref().map(str::len).unwrap_or(0)
+                    + 16;
+                let mut frequencies: HashMap<String, u32> = HashMap::new();
+                for term in terms {
+                    *frequencies.entry(term).or_insert(0) += 1;
+                }
+                for (term, frequency) in frequencies {
+                    memory_bytes += term.len() + 48;
+                    postings
+                        .entry(term)
+                        .or_default()
+                        .push((doc_index, frequency));
+                }
+                docs.push(Bm25Document {
+                    record,
+                    text,
+                    token_len,
+                });
             }
-            for (term, frequency) in frequencies {
-                memory_bytes += term.len() + 48;
-                postings
-                    .entry(term)
-                    .or_default()
-                    .push((doc_index, frequency));
-            }
-            docs.push(Bm25Document { record, token_len });
         }
         for posting in postings.values() {
             memory_bytes += posting.len() * 16;
@@ -365,7 +419,7 @@ impl<'a> Bm25Index<'a> {
         self.memory_bytes
     }
 
-    fn search(&self, query: &str, budget: usize) -> Vec<usize> {
+    fn search(&self, query: &str, budget: usize) -> Vec<(usize, String)> {
         const K1: f64 = 1.5;
         const B: f64 = 0.75;
         if budget == 0 || self.docs.is_empty() || self.average_len <= 0.0 {
@@ -402,7 +456,7 @@ impl<'a> Bm25Index<'a> {
             if score <= 0.0 || used >= budget {
                 break;
             }
-            let text = self.docs[doc_index].record.text.as_str();
+            let text = self.docs[doc_index].text;
             let remaining = budget - used;
             if remaining <= 1 {
                 break;
@@ -417,7 +471,7 @@ impl<'a> Bm25Index<'a> {
                 continue;
             }
             used += estimate_tokens(&body).min(body_budget) + 1;
-            hits.push(doc_index);
+            hits.push((doc_index, body));
         }
         hits
     }
@@ -427,27 +481,32 @@ impl<'a> Bm25Index<'a> {
 struct Bm25Measurements {
     latencies: Vec<f64>,
     recall: Recall,
+    containment: Containment,
 }
 
 impl Bm25Measurements {
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &mut self,
         index: &Bm25Index<'_>,
         budget: usize,
         question: &str,
+        answer: &serde_json::Value,
         evidence: &HashSet<String>,
         evidence_sessions: &HashSet<String>,
     ) {
         let started = Instant::now();
         let hits = index.search(question, budget);
         self.latencies.push(elapsed_ms(started));
+        self.containment
+            .observe(answer, hits.iter().map(|(_, text)| text.as_str()));
         let hit_ids: HashSet<&str> = hits
             .iter()
-            .map(|doc_index| index.docs[*doc_index].record.id.as_str())
+            .map(|(doc_index, _)| index.docs[*doc_index].record.id.as_str())
             .collect();
         let hit_sessions: HashSet<&str> = hits
             .iter()
-            .filter_map(|doc_index| index.docs[*doc_index].record.session_id.as_deref())
+            .filter_map(|(doc_index, _)| index.docs[*doc_index].record.session_id.as_deref())
             .collect();
         self.recall
             .observe_hits(&hit_ids, &hit_sessions, evidence, evidence_sessions);
@@ -459,6 +518,7 @@ impl Bm25Measurements {
 }
 
 struct ComparisonRow {
+    baseline: &'static str,
     dataset: String,
     budget: usize,
     spanmdl_strict: f64,
@@ -473,16 +533,21 @@ struct ComparisonRow {
     bm25_memory_mib: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_comparison_row(
     rows: &mut Vec<ComparisonRow>,
     dataset: &str,
+    baseline: &'static str,
     budget: usize,
     spanmdl: &Measurements,
     bm25: &Bm25Measurements,
     spanmdl_memory_mib: f64,
     bm25_memory_mib: f64,
 ) {
+    bm25.containment
+        .print(&format!("{dataset} @ {budget} {baseline}"));
     rows.push(ComparisonRow {
+        baseline,
         dataset: dataset.to_owned(),
         budget,
         spanmdl_strict: spanmdl.recall.strict_rate(),
@@ -503,12 +568,13 @@ fn print_comparison(rows: &[ComparisonRow]) {
         return;
     }
     println!("\n## 5. Same-machine Okapi BM25 comparison");
-    println!("| Dataset | Budget | spanmdl strict/mean/session | BM25 strict/mean/session | spanmdl p50 ms | BM25 p50 ms | spanmdl MiB | BM25 MiB |");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("| Dataset | Baseline | Budget | spanmdl strict/mean/session | BM25 strict/mean/session | spanmdl p50 ms | BM25 p50 ms | spanmdl MiB | BM25 MiB |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
     for row in rows {
         println!(
-            "| {} | {} | {:.4}/{:.4}/{:.4} | {:.4}/{:.4}/{:.4} | {:.3} | {:.3} | {:.2} | {:.2} |",
+            "| {} | {} | {} | {:.4}/{:.4}/{:.4} | {:.4}/{:.4}/{:.4} | {:.3} | {:.3} | {:.2} | {:.2} |",
             row.dataset,
+            row.baseline,
             row.budget,
             row.spanmdl_strict,
             row.spanmdl_mean,
@@ -652,20 +718,56 @@ fn build_locomo_engine(row: &mut LocomoRow) -> BenchResult<(SpanEngine, HashMap<
     Ok((engine, session_of))
 }
 
+#[derive(Default)]
+struct Baseline {
+    full: Bm25Measurements,
+    small: Bm25Measurements,
+    memory: Vec<f64>,
+}
+
+fn report_baselines(
+    rows: &mut Vec<ComparisonRow>,
+    dataset: &str,
+    index: &IndexMeasurements,
+    full: &Measurements,
+    small: &Measurements,
+    baselines: &[Baseline; 2],
+) {
+    for (label, baseline) in ["BM25 record", "BM25 sentence"].into_iter().zip(baselines) {
+        for (budget, measured, comparison) in
+            [(4500, full, &baseline.full), (500, small, &baseline.small)]
+        {
+            push_comparison_row(
+                rows,
+                dataset,
+                label,
+                budget,
+                measured,
+                comparison,
+                index.memory_p50_mib(),
+                percentile(&baseline.memory, 0.5),
+            );
+        }
+    }
+}
+
 fn locomo(path: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) -> BenchResult<()> {
     let mut full = Measurements::default();
     let mut small = Measurements::default();
     let mut index = IndexMeasurements::default();
-    let mut bm25_full = Bm25Measurements::default();
-    let mut bm25_small = Bm25Measurements::default();
-    let mut bm25_memory = Vec::new();
+    let mut baselines = [Baseline::default(), Baseline::default()];
     read_rows::<LocomoRow>(path, None, |mut row| {
         let started = Instant::now();
         let (engine, session_of) = build_locomo_engine(&mut row)?;
         index.observe(&engine, started);
-        let bm25_index = compare_bm25.then(|| Bm25Index::from_engine(&engine));
-        if let Some(bm25_index) = &bm25_index {
-            bm25_memory.push(mib(bm25_index.memory_estimate_bytes()));
+        let indexes = compare_bm25.then(|| {
+            [
+                Bm25Index::from_engine(&engine),
+                Bm25Index::build(&engine, true),
+            ]
+        });
+        for (baseline, index) in baselines.iter_mut().zip(indexes.iter().flatten()) {
+            baseline.memory.push(mib(index.memory_estimate_bytes()));
         }
         for qa in row.qa {
             let evidence: HashSet<String> = qa
@@ -687,14 +789,44 @@ fn locomo(path: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) -> Ben
                 other => return Err(format!("unknown LoCoMo category {other}").into()),
             };
             if qa.category != 5 {
-                full.query(&engine, 4500, &qa.question, category, &evidence, &sessions);
-                if let Some(bm25_index) = &bm25_index {
-                    bm25_full.query(bm25_index, 4500, &qa.question, &evidence, &sessions);
+                full.query(
+                    &engine,
+                    4500,
+                    &qa.question,
+                    &qa.answer,
+                    category,
+                    &evidence,
+                    &sessions,
+                );
+                for (baseline, bm25_index) in baselines.iter_mut().zip(indexes.iter().flatten()) {
+                    baseline.full.query(
+                        bm25_index,
+                        4500,
+                        &qa.question,
+                        &qa.answer,
+                        &evidence,
+                        &sessions,
+                    );
                 }
             }
-            small.query(&engine, 500, &qa.question, category, &evidence, &sessions);
-            if let Some(bm25_index) = &bm25_index {
-                bm25_small.query(bm25_index, 500, &qa.question, &evidence, &sessions);
+            small.query(
+                &engine,
+                500,
+                &qa.question,
+                &qa.answer,
+                category,
+                &evidence,
+                &sessions,
+            );
+            for (baseline, bm25_index) in baselines.iter_mut().zip(indexes.iter().flatten()) {
+                baseline.small.query(
+                    bm25_index,
+                    500,
+                    &qa.question,
+                    &qa.answer,
+                    &evidence,
+                    &sessions,
+                );
             }
         }
         Ok(())
@@ -703,25 +835,7 @@ fn locomo(path: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) -> Ben
     full.print("LoCoMo", 4500);
     small.print("LoCoMo", 500);
     if compare_bm25 {
-        let bm25_memory = percentile(&bm25_memory, 0.5);
-        push_comparison_row(
-            rows,
-            "LoCoMo",
-            4500,
-            &full,
-            &bm25_full,
-            index.memory_p50_mib(),
-            bm25_memory,
-        );
-        push_comparison_row(
-            rows,
-            "LoCoMo",
-            500,
-            &small,
-            &bm25_small,
-            index.memory_p50_mib(),
-            bm25_memory,
-        );
+        report_baselines(rows, "LoCoMo", &index, &full, &small, &baselines);
     }
     Ok(())
 }
@@ -839,6 +953,8 @@ pub fn export_locomo(
 
 #[derive(Deserialize)]
 struct LongRow {
+    #[serde(default)]
+    answer: serde_json::Value,
     question_id: String,
     question_type: String,
     question: String,
@@ -866,9 +982,7 @@ fn longmemeval(
     let mut index = IndexMeasurements::default();
     let mut full = Measurements::default();
     let mut small = Measurements::default();
-    let mut bm25_full = Bm25Measurements::default();
-    let mut bm25_small = Bm25Measurements::default();
-    let mut bm25_memory = Vec::new();
+    let mut baselines = [Baseline::default(), Baseline::default()];
     read_rows::<LongRow>(path, limit, |row| {
         if row.haystack_sessions.len() != row.haystack_dates.len()
             || row.haystack_sessions.len() != row.haystack_session_ids.len()
@@ -901,9 +1015,14 @@ fn longmemeval(
         }
         engine.prepare();
         index.observe(&engine, started);
-        let bm25_index = compare_bm25.then(|| Bm25Index::from_engine(&engine));
-        if let Some(bm25_index) = &bm25_index {
-            bm25_memory.push(mib(bm25_index.memory_estimate_bytes()));
+        let indexes = compare_bm25.then(|| {
+            [
+                Bm25Index::from_engine(&engine),
+                Bm25Index::build(&engine, true),
+            ]
+        });
+        for (baseline, index) in baselines.iter_mut().zip(indexes.iter().flatten()) {
+            baseline.memory.push(mib(index.memory_estimate_bytes()));
         }
         let sessions: HashSet<String> = row.answer_session_ids.into_iter().collect();
         let category = match row.question_type.as_str() {
@@ -915,11 +1034,41 @@ fn longmemeval(
             "knowledge-update" => "KU",
             other => return Err(format!("unknown LongMemEval category {other}").into()),
         };
-        full.query(&engine, 4500, &row.question, category, &evidence, &sessions);
-        small.query(&engine, 500, &row.question, category, &evidence, &sessions);
-        if let Some(bm25_index) = &bm25_index {
-            bm25_full.query(bm25_index, 4500, &row.question, &evidence, &sessions);
-            bm25_small.query(bm25_index, 500, &row.question, &evidence, &sessions);
+        full.query(
+            &engine,
+            4500,
+            &row.question,
+            &row.answer,
+            category,
+            &evidence,
+            &sessions,
+        );
+        small.query(
+            &engine,
+            500,
+            &row.question,
+            &row.answer,
+            category,
+            &evidence,
+            &sessions,
+        );
+        for (baseline, bm25_index) in baselines.iter_mut().zip(indexes.iter().flatten()) {
+            baseline.full.query(
+                bm25_index,
+                4500,
+                &row.question,
+                &row.answer,
+                &evidence,
+                &sessions,
+            );
+            baseline.small.query(
+                bm25_index,
+                500,
+                &row.question,
+                &row.answer,
+                &evidence,
+                &sessions,
+            );
         }
         Ok(())
     })?;
@@ -927,25 +1076,7 @@ fn longmemeval(
     full.print(label, 4500);
     small.print(label, 500);
     if compare_bm25 {
-        let bm25_memory = percentile(&bm25_memory, 0.5);
-        push_comparison_row(
-            rows,
-            label,
-            4500,
-            &full,
-            &bm25_full,
-            index.memory_p50_mib(),
-            bm25_memory,
-        );
-        push_comparison_row(
-            rows,
-            label,
-            500,
-            &small,
-            &bm25_small,
-            index.memory_p50_mib(),
-            bm25_memory,
-        );
+        report_baselines(rows, label, &index, &full, &small, &baselines);
     }
     Ok(())
 }
@@ -1043,36 +1174,16 @@ fn codebase(code_dir: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) 
             let started = Instant::now();
             let hits = index.search(query, 500);
             bm25_latencies.push(elapsed_ms(started));
-            hits.iter().any(|doc_index| {
-                index.docs[*doc_index]
-                    .record
-                    .text
-                    .to_lowercase()
-                    .contains(&needle.to_lowercase())
-            })
+            hits.iter()
+                .any(|(_, text)| text.to_lowercase().contains(&needle.to_lowercase()))
         });
         answerable_cases += usize::from(*answerable);
-        spanmdl_answerable_hits += usize::from(
-            *answerable && {
-                output
-                    .spans
-                    .iter()
-                    .any(|span| span.text.to_lowercase().contains(&needle.to_lowercase()))
-                    || output
-                        .rendered
-                        .to_lowercase()
-                        .contains(&needle.to_lowercase())
-            },
-        );
-        bm25_answerable_hits += usize::from(*answerable && bm25_found);
         let found = output
             .spans
             .iter()
-            .any(|span| span.text.to_lowercase().contains(&needle.to_lowercase()))
-            || output
-                .rendered
-                .to_lowercase()
-                .contains(&needle.to_lowercase());
+            .any(|span| span.text.to_lowercase().contains(&needle.to_lowercase()));
+        spanmdl_answerable_hits += usize::from(*answerable && found);
+        bm25_answerable_hits += usize::from(*answerable && bm25_found);
         let ok = if *answerable {
             found && output.verdict != Verdict::Abstain && output.estimated_tokens <= 500
         } else {
@@ -1095,6 +1206,7 @@ fn codebase(code_dir: &Path, compare_bm25: bool, rows: &mut Vec<ComparisonRow>) 
         let spanmdl_recall = spanmdl_answerable_hits as f64 / denominator;
         let bm25_recall = bm25_answerable_hits as f64 / denominator;
         rows.push(ComparisonRow {
+            baseline: "BM25 record",
             dataset: "Codebase answerable".into(),
             budget: 500,
             spanmdl_strict: spanmdl_recall,
@@ -1502,6 +1614,162 @@ mod tests {
         .join(file_name)
     }
 
+    fn containment_fixture() -> crate::mdl::SearchOutput {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn".into(),
+            source: "HeaderOnly".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "Zebraxylophone Austin.".into(),
+        });
+        let output = search(&engine, "Zebraxylophone Austin", 1000);
+        assert_ne!(output.verdict, Verdict::Abstain);
+        assert!(output.rendered.contains("Austin"));
+        output
+    }
+
+    #[test]
+    fn abstention_counts_hidden_gold_only_for_retrieval() {
+        let mut output = containment_fixture();
+        output.verdict = Verdict::Abstain;
+        output.rendered = "[Verdict] Abstain".into();
+        let mut stats = Measurements::default();
+        stats.observe_containment(&serde_json::json!("Austin"), &output);
+        assert_eq!((stats.visible.hits, stats.visible.eligible), (0, 1));
+        assert_eq!((stats.retrieved.hits, stats.retrieved.eligible), (1, 1));
+    }
+
+    #[test]
+    fn containment_excludes_headers_and_verdicts() {
+        let output = containment_fixture();
+        let mut stats = Measurements::default();
+        for gold in ["HeaderOnly", "[Verdict]"] {
+            assert!(output.rendered.contains(gold), "{}", output.rendered);
+            stats.observe_containment(&serde_json::json!(gold), &output);
+        }
+        assert_eq!((stats.visible.hits, stats.visible.eligible), (0, 2));
+        assert_eq!((stats.retrieved.hits, stats.retrieved.eligible), (0, 2));
+        stats.observe_containment(&serde_json::json!("Austin"), &output);
+        assert_eq!((stats.visible.hits, stats.retrieved.hits), (1, 1));
+    }
+
+    #[test]
+    fn literal_containment_uses_only_budgeted_excerpts_and_skips_missing_gold() {
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn".into(),
+            source: "test".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: Some("session".into()),
+            text: format!("{}. Zebraxylophone Austin.", "padding ".repeat(100)),
+        });
+        let gold = serde_json::json!("Austin");
+        for sentences in [false, true] {
+            let index = Bm25Index::build(&engine, sentences);
+            let mut stats = Bm25Measurements::default();
+            stats.query(
+                &index,
+                16,
+                "Zebraxylophone",
+                &gold,
+                &HashSet::from(["turn".into()]),
+                &HashSet::from(["session".into()]),
+            );
+            assert_eq!(stats.recall.strict, 1);
+            assert_eq!(stats.recall.session, 1);
+            assert_eq!(stats.containment.hits, usize::from(sentences));
+            let hits = index.search("Zebraxylophone", 16);
+            assert!(
+                estimate_tokens(
+                    &hits
+                        .iter()
+                        .map(|(_, s)| format!("{s}\n"))
+                        .collect::<String>()
+                ) <= 16
+            );
+        }
+        let mut stats = Containment::default();
+        for missing in [
+            serde_json::Value::Null,
+            serde_json::json!("   "),
+            serde_json::json!([]),
+        ] {
+            stats.observe(&missing, ["Austin"].into_iter());
+        }
+        stats.observe(&gold, ["Aus", "tin", "austin"].into_iter());
+        assert_eq!((stats.hits, stats.eligible, stats.missing), (0, 1, 3));
+    }
+
+    fn naive_maximal_estimated_prefix(text: &str, budget: usize) -> String {
+        let mut best = 0usize;
+        for end in text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(text.len()))
+        {
+            if estimate_tokens(&text[..end]) <= budget {
+                best = end;
+            }
+        }
+        text[..best].to_owned()
+    }
+
+    #[test]
+    fn truncated_estimated_tokens_is_maximal_across_character_classes() {
+        let cases = [
+            format!("{}gold{}", " ".repeat(2400), "9".repeat(800)),
+            format!("{}gold{}", "abcdefgh".repeat(160), "9".repeat(800)),
+            format!("{}gold{}", "1234567890".repeat(80), "abcdef".repeat(200)),
+            format!("{}東京🦀égold{}", " \t".repeat(500), "9".repeat(800)),
+        ];
+        for text in &cases {
+            for budget in [0usize, 1, 2, 3, 4, 5, 7, 16, 64, 500] {
+                let actual = truncated_to_estimated_tokens(text, budget);
+                let expected = naive_maximal_estimated_prefix(text, budget);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "budget {budget} text prefix {:?}",
+                    &text[..text.len().min(80)]
+                );
+                assert!(estimate_tokens(&actual) <= budget);
+            }
+        }
+    }
+
+    #[test]
+    fn bm25_500_budget_keeps_low_cost_gold_beyond_legacy_byte_cap() {
+        for sentences in [false, true] {
+            let mut engine = SpanEngine::new();
+            let gold = "zebraxylophonegold";
+            let text = format!("{}{} {}", " ".repeat(2100), gold, "9".repeat(1200));
+            assert!(text.find(gold).unwrap() > 500 * 4 + 16);
+            engine.append_record(RecordInput {
+                id: "turn".into(),
+                source: "test".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("session".into()),
+                text: text.clone(),
+            });
+            let index = Bm25Index::build(&engine, sentences);
+            let hits = index.search(gold, 500);
+            let body = hits
+                .iter()
+                .map(|(_, body)| body.as_str())
+                .find(|body| body.contains(gold))
+                .unwrap_or_else(|| panic!("gold missing at sentences={sentences}: {:?}", hits));
+            assert!(estimate_tokens(body) <= 499);
+            assert!(
+                body.len() < text.len(),
+                "oversized tail was not truncated at sentences={sentences}"
+            );
+        }
+    }
+
     #[test]
     fn bm25_baseline_is_standard_budgeted_and_isolated_to_bench() {
         let mut engine = SpanEngine::new();
@@ -1527,7 +1795,7 @@ mod tests {
         }
         let index = Bm25Index::from_engine(&engine);
         let hits = index.search("zebraxylophone serial", 500);
-        assert_eq!(hits.first().copied(), Some(0));
+        assert_eq!(hits.first().map(|hit| hit.0), Some(0));
         assert!(index.memory_estimate_bytes() > 0);
         for budget in 1..32 {
             let truncated = truncated_to_estimated_tokens(

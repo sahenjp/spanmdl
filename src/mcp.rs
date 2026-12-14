@@ -52,7 +52,7 @@ fn tools_list() -> Value {
             },
             {
                 "name":"spanmdl_search",
-                "description":"Counterfactual-MDL exact verbatim search",
+                "description":"Rendered evidence and verdict only. Budget includes headers and uses estimate_tokens, a model-independent estimate.",
                 "inputSchema":{
                     "type":"object",
                     "properties":{"query":{"type":"string"},"budget":{"type":"integer","minimum":1}},
@@ -234,10 +234,10 @@ impl McpServer {
                         budget
                     }
                 };
-                tool_text(
+                let output = search(&self.engine, query, budget);
+                result(
                     id,
-                    serde_json::to_value(search(&self.engine, query, budget))
-                        .unwrap_or_else(|_| json!({})),
+                    json!({"content":[{"type":"text","text":output.rendered}],"isError":false}),
                 )
             }
             "spanmdl_status" => tool_text(
@@ -348,14 +348,18 @@ mod tests {
             .unwrap()
     }
 
-    fn search_call(id: usize, budget: Value) -> String {
+    fn search_call_query(id: usize, budget: Value, query: &str) -> String {
         json!({
             "jsonrpc":"2.0",
             "id":id,
             "method":"tools/call",
-            "params":{"name":"spanmdl_search","arguments":{"query":"test","budget":budget}}
+            "params":{"name":"spanmdl_search","arguments":{"query":query,"budget":budget}}
         })
         .to_string()
+    }
+
+    fn search_call(id: usize, budget: Value) -> String {
+        search_call_query(id, budget, "test")
     }
 
     fn append_call(id: usize, text: &str) -> String {
@@ -562,21 +566,22 @@ mod tests {
         })
         .to_string();
         let response = server.handle_message(&request).expect("search response");
-        let payload = structured(&response);
-        let spans = payload["spans"].as_array().cloned().unwrap_or_default();
-        assert!(
-            !spans.is_empty(),
-            "reloaded index lost the record: {payload}"
-        );
-        assert!(
-            spans.iter().any(|span| span["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Zebraxylophone"))),
-            "reloaded span text missing: {payload}"
-        );
-        assert!(payload["rendered"]
-            .as_str()
-            .is_some_and(|rendered| rendered.contains("Zebraxylophone")));
+        let response: Value = serde_json::from_str(&response).unwrap();
+        let result = &response["result"];
+        assert!(result.get("structuredContent").is_none());
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Zebraxylophone"), "{text}");
+        assert!(crate::model::estimate_tokens(text) <= 500);
+        for budget in [1, 8, 32, 64] {
+            let response = server
+                .handle_message(&search_call(8, json!(budget)))
+                .unwrap();
+            let value: Value = serde_json::from_str(&response).unwrap();
+            let text = value["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, search(&server.engine, "test", budget).rendered);
+            assert!(crate::model::estimate_tokens(text) <= budget);
+        }
     }
 
     #[test]
@@ -635,6 +640,41 @@ mod tests {
             json!(index_path.display().to_string())
         );
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn maximum_json_budget_returns_evidence_on_wide_usize() {
+        let mut server = McpServer::new(None).expect("server");
+        let response = server
+            .handle_message(&append_call(
+                3,
+                "Alice keeps her Zebraxylophone serial QX-9317 in the blue box.",
+            ))
+            .expect("append response");
+        assert!(serde_json::from_str::<Value>(&response)
+            .unwrap()
+            .get("result")
+            .is_some());
+
+        let response = server
+            .handle_message(&search_call_query(
+                4,
+                json!(u64::MAX),
+                "Where is the Zebraxylophone QX-9317?",
+            ))
+            .expect("maximum budget response");
+        let value: Value = serde_json::from_str(&response).unwrap();
+        if usize::BITS >= 64 {
+            let text = value["result"]["content"][0]["text"]
+                .as_str()
+                .expect("search text");
+            assert!(
+                text.contains("Zebraxylophone"),
+                "maximum budget returned no evidence: {text}"
+            );
+        } else {
+            assert_eq!(error_code(&response), -32602);
+        }
     }
 
     #[test]

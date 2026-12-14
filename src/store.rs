@@ -3,7 +3,8 @@ use crate::model::{mix64, RecordInput, SpanEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -82,10 +83,92 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 pub fn wal_path_for(index_path: &Path) -> PathBuf {
     let mut path = index_path.as_os_str().to_os_string();
     path.push(".wal");
     PathBuf::from(path)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot<T> {
+    #[serde(flatten)]
+    store: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wal_checkpoint: Option<WalCheckpoint>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WalCheckpoint {
+    generation: Option<u64>,
+    bytes: u64,
+}
+
+// A generation belongs to a WAL file, not to the record contents. Old JSONL
+// files have no generation. Every newly created WAL gets a fresh one.
+fn wal_generation(first_line: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Header {
+        wal_generation: u64,
+    }
+    serde_json::from_slice::<Header>(first_line)
+        .ok()
+        .map(|h| h.wal_generation)
+}
+
+// Both checkpointing and append must agree on the position immediately
+// after the last complete record, even if a crash tore the final write.
+fn wal_end(mut file: &fs::File, path: &Path) -> std::io::Result<(u64, bool)> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok((len, false));
+    }
+    let bytes = fs::read(path)?;
+    let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if serde_json::from_slice::<RecordInput>(&bytes[start..]).is_ok() {
+        Ok((len, true))
+    } else {
+        Ok((start as u64, false))
+    }
+}
+
+fn checkpoint(path: &Path) -> std::io::Result<Option<WalCheckpoint>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (bytes, _) = wal_end(&file, path)?;
+    (&file).rewind()?;
+    let mut first = Vec::new();
+    BufReader::new(file).read_until(b'\n', &mut first)?;
+    Ok(Some(WalCheckpoint {
+        generation: wal_generation(&first),
+        bytes,
+    }))
 }
 
 impl IndexStore {
@@ -94,14 +177,17 @@ impl IndexStore {
             Self::load(path)
         } else {
             let mut store = Self::default();
-            store.replay_wal(path)?;
+            store.replay_wal(path, None)?;
             Ok(store)
         }
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut store: Self = serde_json::from_slice(&bytes)
+        let Snapshot {
+            mut store,
+            wal_checkpoint,
+        }: Snapshot<Self> = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         if store.format_version != INDEX_FORMAT_VERSION {
             return Err(format!(
@@ -110,17 +196,28 @@ impl IndexStore {
                 store.format_version
             ));
         }
-        store.replay_wal(path)?;
+        store.replay_wal(path, wal_checkpoint)?;
         Ok(store)
     }
 
-    fn replay_wal(&mut self, index_path: &Path) -> Result<(), String> {
+    fn replay_wal(
+        &mut self,
+        index_path: &Path,
+        checkpoint: Option<WalCheckpoint>,
+    ) -> Result<(), String> {
         let wal_path = wal_path_for(index_path);
         let bytes = match fs::read(&wal_path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("{}: {error}", wal_path.display())),
         };
+        let mut bytes = bytes.as_slice();
+        if let Some(mark) = checkpoint {
+            let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+            if mark.generation == wal_generation(first) {
+                bytes = &bytes[mark.bytes.min(bytes.len() as u64) as usize..];
+            }
+        }
         let mut offset = 0usize;
         for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
             offset += line.len() + 1;
@@ -152,22 +249,59 @@ impl IndexStore {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
         let wal_path = wal_path_for(index_path);
+        let wal_existed = wal_path.exists();
         let mut file = fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&wal_path)
             .map_err(|error| format!("{}: {error}", wal_path.display()))?;
-        let mut line = serde_json::to_string(record).map_err(|error| error.to_string())?;
+        let len = wal_end(&file, &wal_path)
+            .and_then(|(len, needs_separator)| {
+                if needs_separator {
+                    file.write_all(b"\n")?;
+                } else if len < file.metadata()?.len() {
+                    file.set_len(len)?;
+                }
+                Ok(len)
+            })
+            .map_err(|error| format!("{}: {error}", wal_path.display()))?;
+        #[derive(Serialize)]
+        struct FirstRecord<'a> {
+            wal_generation: u64,
+            #[serde(flatten)]
+            record: &'a RecordInput,
+        }
+        let mut line = if len == 0 {
+            serde_json::to_string(&FirstRecord {
+                wal_generation: RandomState::new().hash_one(index_path),
+                record,
+            })
+        } else {
+            serde_json::to_string(record)
+        }
+        .map_err(|error| error.to_string())?;
         line.push('\n');
         file.write_all(line.as_bytes())
             .and_then(|()| file.sync_data())
-            .map_err(|error| format!("{}: {error}", wal_path.display()))
+            .map_err(|error| format!("{}: {error}", wal_path.display()))?;
+        if !wal_existed || len == 0 {
+            sync_parent_dir(&wal_path)?;
+        }
+        Ok(())
     }
 
     /// Write through a temporary sibling and `rename` over the target, so an
     /// interrupted save leaves the previous index intact.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        let wal_path = wal_path_for(path);
+        let wal_checkpoint =
+            checkpoint(&wal_path).map_err(|error| format!("{}: {error}", wal_path.display()))?;
+        let bytes = serde_json::to_vec(&Snapshot {
+            store: self,
+            wal_checkpoint,
+        })
+        .map_err(|error| error.to_string())?;
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -188,7 +322,7 @@ impl IndexStore {
             let _ = fs::remove_file(&temporary);
             return Err(format!("{}: {error}", path.display()));
         }
-        let wal_path = wal_path_for(path);
+        sync_parent_dir(path)?;
         match fs::remove_file(&wal_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -696,6 +830,64 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_skips_only_compacted_prefix_even_for_identical_records() {
+        for legacy in [true, false] {
+            let dir = TempDir::new("wal-checkpoint");
+            let path = dir.path().join("index.spanmdl");
+            let wal = wal_path_for(&path);
+            let record: RecordInput =
+                serde_json::from_str(r#"{"id":"x","source":"s","text":"same"}"#).unwrap();
+            fs::write(&path, serde_json::to_vec(&IndexStore::default()).unwrap()).unwrap();
+            if legacy {
+                fs::write(
+                    &wal,
+                    format!("{}\n", serde_json::to_string(&record).unwrap()),
+                )
+                .unwrap();
+            } else {
+                IndexStore::append_wal(&path, &record).unwrap();
+            }
+            let stale = fs::read(&wal).unwrap();
+            IndexStore::load(&path).unwrap().save(&path).unwrap();
+            fs::write(&wal, stale).unwrap(); // crash between rename and unlink
+            assert_eq!(IndexStore::load(&path).unwrap().records.len(), 1);
+            IndexStore::append_wal(&path, &record).unwrap();
+            let recovered = IndexStore::load(&path).unwrap();
+            assert_eq!(recovered.records.len(), 2);
+            recovered.save(&path).unwrap();
+            IndexStore::append_wal(&path, &record).unwrap();
+            assert_eq!(IndexStore::load(&path).unwrap().records.len(), 3);
+        }
+    }
+
+    #[test]
+    fn wal_append_handles_a_bare_relative_index_path() {
+        let name = format!(
+            "spanmdl-store-{}-relative-index.spanmdl",
+            std::process::id()
+        );
+        let index_path = PathBuf::from(&name);
+        let wal_path = wal_path_for(&index_path);
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&index_path);
+        let record = RecordInput {
+            id: "relative".into(),
+            source: "memory".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "relative path wal record".into(),
+        };
+        IndexStore::append_wal(&index_path, &record).expect("append bare relative wal");
+        assert!(wal_path.exists());
+        let loaded = IndexStore::load_or_new(&index_path).expect("load bare relative wal");
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, "relative");
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&index_path);
+    }
+
+    #[test]
     fn wal_append_replays_and_compacts_on_save() {
         let dir = TempDir::new("wal-roundtrip");
         let index_path = dir.path().join("index.spanmdl");
@@ -766,11 +958,15 @@ mod tests {
         let mut line = serde_json::to_string(&record).expect("serialize record");
         line.push('\n');
         line.push_str("{\"id\":\"partial\"");
-        fs::write(wal_path_for(&index_path), line).expect("write wal");
+        fs::write(wal_path_for(&index_path), &line).expect("write wal");
 
         let loaded = IndexStore::load(&index_path).expect("load with partial wal");
         assert_eq!(loaded.records.len(), 1);
         assert_eq!(loaded.records[0].text, "complete wal record");
+        loaded.save(&index_path).unwrap();
+        fs::write(wal_path_for(&index_path), line).unwrap();
+        IndexStore::append_wal(&index_path, &record).unwrap();
+        assert_eq!(IndexStore::load(&index_path).unwrap().records.len(), 2);
     }
 
     #[test]

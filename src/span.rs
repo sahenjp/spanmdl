@@ -4,6 +4,9 @@ use crate::model::{
 use crate::temporal::annotate_relative_dates;
 use serde::Serialize;
 
+const TIGHT_DIALOGUE_DIRECT_BODY_TOKENS: usize = 22;
+const TIGHT_DIALOGUE_COHERENT_MIN_BUDGET: usize = 240;
+
 #[derive(Clone, Copy, Debug)]
 pub struct SpanAnchor {
     pub record_index: usize,
@@ -34,12 +37,12 @@ pub struct ExtractedSpan {
 
 /// Text exactly as `compose_rendered` renders one span body. The extracted
 /// span itself remains byte-verbatim; temporal grounding is a presentation
-/// layer and is enabled only for wide dialogue contexts.
+/// layer for dialogue contexts large enough to carry coherent evidence.
 pub(crate) fn rendered_span_text<'a>(
     span: &'a ExtractedSpan,
     budget_tokens: usize,
 ) -> std::borrow::Cow<'a, str> {
-    if budget_tokens > 800 && span.session_id.is_some() {
+    if span.session_id.is_some() && budget_tokens >= TIGHT_DIALOGUE_COHERENT_MIN_BUDGET {
         let annotated = annotate_relative_dates(&span.text, span.timestamp_label.as_deref());
         if annotated == span.text {
             std::borrow::Cow::Borrowed(span.text.as_str())
@@ -401,7 +404,124 @@ fn leading_attribution_end(text: &str, start: usize, focus_start: usize) -> Opti
     }
 }
 
+fn window_surprisal_bits(engine: &SpanEngine, text: &str) -> f64 {
+    let normalized = normalize_text(text);
+    engine
+        .model
+        .bits_for_normalized(&normalized.text)
+        .into_iter()
+        .map(f64::from)
+        .sum()
+}
+
+fn coherent_clause_window(
+    engine: &SpanEngine,
+    record: &Record,
+    start: usize,
+    end: usize,
+    focus_start: usize,
+    focus_end: usize,
+    token_budget: usize,
+) -> Option<(usize, usize)> {
+    let text = record.text.as_str();
+    let mut edges = vec![start];
+    for (relative, c) in text[start..end].char_indices() {
+        let index = start + relative;
+        if c == '\n'
+            || matches!(
+                c,
+                '.' | '!' | '?' | '。' | '！' | '？' | ',' | ';' | '，' | '、' | '；' | '—' | '–'
+            )
+        {
+            let edge = (index + c.len_utf8()).min(end);
+            if edge > *edges.last().unwrap() {
+                edges.push(edge);
+            }
+        }
+    }
+    if edges.last().copied() != Some(end) {
+        edges.push(end);
+    }
+    let mut focus_edge = 0;
+    for (index, pair) in edges.windows(2).enumerate() {
+        if focus_start >= pair[0] && focus_start < pair[1] {
+            focus_edge = index;
+            break;
+        }
+    }
+    let focus_right_edge = edges
+        .iter()
+        .enumerate()
+        .skip(focus_edge + 1)
+        .find_map(|(index, edge)| (*edge >= focus_end).then_some(index))
+        .unwrap_or(edges.len() - 1);
+    if focus_right_edge >= edges.len()
+        || record.estimate_text_tokens(edges[focus_edge], edges[focus_right_edge]) > token_budget
+    {
+        return None;
+    }
+
+    let mut starts: Vec<usize> = edges
+        .iter()
+        .copied()
+        .filter(|edge| *edge <= focus_start)
+        .collect();
+    for (relative, c) in text[start..focus_start].char_indices() {
+        if c.is_whitespace() {
+            starts.push(start + relative + c.len_utf8());
+        }
+    }
+    let mut focus_word_start = focus_start;
+    while focus_word_start > start {
+        let Some(previous) = text[..focus_word_start].chars().next_back() else {
+            break;
+        };
+        if previous.is_whitespace() {
+            break;
+        }
+        focus_word_start -= previous.len_utf8();
+    }
+    starts.push(focus_word_start);
+    starts.sort_unstable();
+    starts.dedup();
+
+    let mut best: Option<(f64, usize, usize, usize)> = None;
+    for &candidate_start in starts.iter().rev() {
+        if candidate_start > focus_start {
+            continue;
+        }
+        if record.estimate_text_tokens(candidate_start, edges[focus_right_edge]) > token_budget {
+            break;
+        }
+        for &candidate_end in edges.iter().skip(focus_right_edge) {
+            if candidate_end < focus_end {
+                continue;
+            }
+            let cost = record.estimate_text_tokens(candidate_start, candidate_end);
+            if cost > token_budget {
+                break;
+            }
+            let Some(window) = text.get(candidate_start..candidate_end) else {
+                continue;
+            };
+            let bits = window_surprisal_bits(engine, window);
+            let better = best.is_none_or(|(best_bits, best_end, _, best_cost)| {
+                bits > best_bits + 1e-6
+                    || ((bits - best_bits).abs() <= 1e-6
+                        && (candidate_end > best_end || cost < best_cost))
+            });
+            if better {
+                best = Some((bits, candidate_end, candidate_start, cost));
+            }
+        }
+    }
+    best.and_then(|(_, candidate_end, candidate_start, _)| {
+        (candidate_start < candidate_end).then_some((candidate_start, candidate_end))
+    })
+}
+
 fn bounded_sentence_window(
+    engine: &SpanEngine,
     record: &Record,
     start: usize,
     end: usize,
@@ -466,23 +586,36 @@ fn bounded_sentence_window(
     let mut best_start = edges[left];
     let mut best_end = edges[right];
     if best_start >= best_end || record.estimate_text_tokens(best_start, best_end) > token_budget {
-        let match_width = focus_end.saturating_sub(focus_start).max(1);
-        let width_bytes = token_budget.saturating_mul(4).max(match_width + 2);
-        let center = (focus_start + focus_end) / 2;
-        let mut raw_start = center.saturating_sub(width_bytes / 2);
-        let mut raw_end = (raw_start + width_bytes).min(text.len());
-        raw_start = raw_end.saturating_sub(width_bytes);
-        if raw_start > focus_start {
-            raw_end = (raw_end + (raw_start - focus_start)).min(text.len());
-            raw_start = focus_start;
+        if let Some((clause_start, clause_end)) = coherent_clause_window(
+            engine,
+            record,
+            start,
+            end,
+            focus_start,
+            focus_end,
+            token_budget,
+        ) {
+            best_start = clause_start;
+            best_end = clause_end;
+        } else {
+            let match_width = focus_end.saturating_sub(focus_start).max(1);
+            let width_bytes = token_budget.saturating_mul(4).max(match_width + 2);
+            let center = (focus_start + focus_end) / 2;
+            let mut raw_start = center.saturating_sub(width_bytes / 2);
+            let mut raw_end = (raw_start + width_bytes).min(text.len());
+            raw_start = raw_end.saturating_sub(width_bytes);
+            if raw_start > focus_start {
+                raw_end = (raw_end + (raw_start - focus_start)).min(text.len());
+                raw_start = focus_start;
+            }
+            if raw_end < focus_end {
+                let shift = focus_end - raw_end;
+                raw_start = raw_start.saturating_sub(shift);
+                raw_end = focus_end;
+            }
+            best_start = char_floor(text, raw_start.max(start));
+            best_end = char_ceil(text, raw_end.min(end));
         }
-        if raw_end < focus_end {
-            let shift = focus_end - raw_end;
-            raw_start = raw_start.saturating_sub(shift);
-            raw_end = focus_end;
-        }
-        best_start = char_floor(text, raw_start.max(start));
-        best_end = char_ceil(text, raw_end.min(end));
         if best_start > focus_start || best_end < focus_end {
             best_start = focus_start;
             best_end = focus_end;
@@ -595,6 +728,7 @@ fn extract_one(
         let outer_start = byte_start;
         let outer_end = byte_end;
         let fitted = bounded_sentence_window(
+            engine,
             record,
             outer_start,
             outer_end,
@@ -644,7 +778,7 @@ fn exact_marginal_fixed_overhead(
     header_overhead: usize,
     chosen: &[ChosenSpan],
     budget_tokens: usize,
-) -> isize {
+) -> i128 {
     let item_overhead = record
         .map(|record| render_item_overhead_for_record(record, budget_tokens))
         .unwrap_or_else(|| render_item_overhead(budget_tokens));
@@ -962,18 +1096,22 @@ fn marginal_fixed_render_overhead(
     item_overhead: usize,
     gap_marker_delta: isize,
     budget_tokens: usize,
-) -> isize {
-    let mut cost = item_overhead as isize;
+) -> i128 {
+    let mut cost = item_overhead as i128;
     if !group_already_selected {
-        cost += header_overhead as isize;
+        cost += header_overhead as i128;
         if budget_tokens > 800 && any_group_selected {
             cost += 1;
         }
     }
     if budget_tokens > 800 {
-        cost += gap_marker_delta * estimate_tokens("...\n") as isize;
+        cost += gap_marker_delta as i128 * estimate_tokens("...\n") as i128;
     }
     cost
+}
+
+fn deduct_signed_cost(remaining: &mut usize, cost: i128) {
+    *remaining = (*remaining as i128 - cost).clamp(0, usize::MAX as i128) as usize;
 }
 
 /// Split ascending, deduplicated record indices into maximal contiguous runs.
@@ -1094,11 +1232,11 @@ impl EpisodePacker<'_> {
             self.budget_tokens,
         );
         let text_tokens = rendered_span_text_tokens(&span, self.budget_tokens);
-        let cost = fixed + text_tokens as isize;
-        if cost > *self.remaining as isize {
+        let cost = fixed + text_tokens as i128;
+        if cost > *self.remaining as i128 {
             return false;
         }
-        *self.remaining = (*self.remaining as isize - cost).max(0) as usize;
+        deduct_signed_cost(self.remaining, cost);
         *self.group_tokens.entry(group_key).or_insert(0.0) += text_tokens as f64;
         self.chosen
             .push((anchor, span, self.filler_budget, text_tokens));
@@ -1289,12 +1427,20 @@ pub(crate) fn extract_spans_with_budgets(
             let old = &mut unique[position];
             let old_any_focus = old.normalized_start == 0 && old.normalized_end <= 1;
             let merged_adds_query_bytes = old.adds_query_bytes || anchor.adds_query_bytes;
-            if anchor.score > old.score
-                || (anchor.score == old.score && anchor.normalized_start < old.normalized_start)
-                || (old_any_focus && !any_focus)
+            let direct_replaces_bridge = !anchor.bridge && old.bridge;
+            let bridge_over_direct = anchor.bridge && !old.bridge;
+            let focus_replaces_empty = old_any_focus && !any_focus;
+            let merged_score = old.score.max(anchor.score);
+            if direct_replaces_bridge
+                || focus_replaces_empty
+                || (!bridge_over_direct
+                    && (anchor.score > old.score
+                        || (anchor.score == old.score
+                            && anchor.normalized_start < old.normalized_start)))
             {
                 *old = *anchor;
             }
+            old.score = merged_score;
             old.adds_query_bytes = merged_adds_query_bytes;
         } else {
             unique.push(*anchor);
@@ -1396,6 +1542,14 @@ pub(crate) fn extract_spans_with_budgets(
         256
     };
     let many_anchors = unique.len() >= 12;
+    let tight_direct_body = std::env::var("SPANMDL_TUNE_TIGHT_DIRECT_BODY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(if budget_tokens >= TIGHT_DIALOGUE_COHERENT_MIN_BUDGET {
+            TIGHT_DIALOGUE_DIRECT_BODY_TOKENS
+        } else {
+            compact_body
+        });
     let body_costs: Vec<usize> = unique
         .iter()
         .map(|anchor| {
@@ -1409,9 +1563,20 @@ pub(crate) fn extract_spans_with_budgets(
                 .is_some_and(|text| !text.is_ascii());
             let record = engine.record(anchor.record_index);
             let record_len = record.map_or(0, |record| record.text.len());
+            let exact_focus = !(anchor.normalized_start == 0 && anchor.normalized_end <= 1);
+            let focus_len = anchor
+                .normalized_end
+                .saturating_sub(anchor.normalized_start);
+            let informative_focus = exact_focus && (focus_len >= 4 || nonascii_copy);
+            let tight_direct_dialogue = budget_tokens <= 800
+                && !anchor.bridge
+                && informative_focus
+                && record.is_some_and(|record| record.session_id.is_some());
             let long_dialogue_turn = budget_tokens <= 800 && many_anchors && record_len > 256;
             let long_record = record_len > 512;
-            let nominal_body = if budget_tokens <= 800 && nonascii_copy {
+            let nominal_body = if tight_direct_dialogue {
+                tight_direct_body
+            } else if budget_tokens <= 800 && nonascii_copy {
                 24
             } else if long_file_tight {
                 compact_body
@@ -1422,10 +1587,16 @@ pub(crate) fn extract_spans_with_budgets(
             } else {
                 compact_body
             };
-            let whole_record_tokens = record
-                .filter(|_| budget_tokens > 800)
-                .map(|record| record.estimate_text_tokens(0, record.text.len()));
-            if whole_record_tokens.is_some_and(|tokens| tokens <= expanded_body) {
+            let whole_record_tokens =
+                record.map(|record| record.estimate_text_tokens(0, record.text.len()));
+            if tight_direct_dialogue {
+                whole_record_tokens
+                    .filter(|tokens| *tokens <= tight_direct_body)
+                    .unwrap_or(tight_direct_body)
+                    .max(1)
+            } else if budget_tokens > 800
+                && whole_record_tokens.is_some_and(|tokens| tokens <= expanded_body)
+            {
                 whole_record_tokens.unwrap_or(0).max(1)
             } else {
                 nominal_body
@@ -1585,8 +1756,8 @@ pub(crate) fn extract_spans_with_budgets(
                 &chosen,
                 budget_tokens,
             );
-            let cost = fixed_cost + body_costs[index] as isize;
-            if cost <= 0 || cost > remaining as isize {
+            let cost = fixed_cost + body_costs[index] as i128;
+            if cost <= 0 || cost > remaining as i128 {
                 continue;
             }
             let cost = cost as usize;
@@ -1658,11 +1829,11 @@ pub(crate) fn extract_spans_with_budgets(
             &chosen,
             budget_tokens,
         );
-        let available = remaining as isize - fixed;
+        let available = remaining as i128 - fixed;
         if available <= 0 {
             continue;
         }
-        let allocation = body_costs[index].min(available as usize);
+        let allocation = body_costs[index].min(usize::try_from(available).unwrap_or(usize::MAX));
         let Some(span) = extract_one(engine, anchor, allocation) else {
             continue;
         };
@@ -1674,9 +1845,9 @@ pub(crate) fn extract_spans_with_budgets(
             continue;
         }
         let text_tokens = rendered_span_text_tokens(&span, budget_tokens);
-        let cost = text_tokens as isize + fixed;
-        if cost >= 0 && cost <= remaining as isize {
-            remaining -= cost as usize;
+        let cost = text_tokens as i128 + fixed;
+        if cost >= 0 && cost <= remaining as i128 {
+            deduct_signed_cost(&mut remaining, cost);
             *group_tokens.entry(group_keys[index].clone()).or_insert(0.0) += text_tokens as f64;
             chosen.push((anchor, span, allocation, text_tokens));
         }
@@ -1732,7 +1903,7 @@ pub(crate) fn extract_spans_with_budgets(
     let tight_budget = budget_tokens <= 800;
     let tight_widened_cap = if long_file_tight { expanded_body } else { 14 };
     for pass in 0..2 {
-        if tight_budget && remaining < 40 {
+        if tight_budget && remaining < 8 {
             break;
         }
         let mut grew = false;
@@ -1748,7 +1919,7 @@ pub(crate) fn extract_spans_with_budgets(
             order
         };
         for position in order {
-            let minimum_remaining = if tight_budget { 40 } else { 8 };
+            let minimum_remaining = 8;
             if remaining < minimum_remaining {
                 break;
             }
@@ -1756,7 +1927,13 @@ pub(crate) fn extract_spans_with_budgets(
                 let entry = &chosen[position];
                 (entry.0, entry.2, entry.3)
             };
-            let widened_cap = if tight_budget {
+            let widened_cap = if tight_budget
+                && engine
+                    .record(anchor.record_index)
+                    .is_some_and(|record| record.session_id.is_some())
+            {
+                tight_direct_body
+            } else if tight_budget {
                 tight_widened_cap
             } else if budget_tokens > 800
                 && engine
@@ -1777,7 +1954,7 @@ pub(crate) fn extract_spans_with_budgets(
                 .record(anchor.record_index)
                 .map(|record| render_item_overhead_for_record(record, budget_tokens))
                 .unwrap_or_else(|| render_item_overhead(budget_tokens));
-            let target = widened_cap.min(allocation + remaining / (2 - pass));
+            let target = widened_cap.min(allocation.saturating_add(remaining / (2 - pass)));
             if target <= allocation {
                 continue;
             }
@@ -1840,6 +2017,63 @@ pub fn sort_spans_for_render(spans: &mut [ExtractedSpan]) {
 mod tests {
     use super::*;
     use crate::model::RecordInput;
+
+    #[test]
+    fn maximum_budget_selects_and_packs_session_evidence() {
+        let mut engine = SpanEngine::new();
+        let turns = [
+            "alpha rareneedlezero ordinary context",
+            "middle bridge turn without the query terms",
+            "omega rareneedletwo ordinary context",
+        ];
+        for (index, text) in turns.iter().enumerate() {
+            engine.append_record(RecordInput {
+                id: format!("turn{index}"),
+                source: "memory/S-max".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("S-max".into()),
+                text: (*text).into(),
+            });
+        }
+        let focus = |record_index: usize, needle: &str| {
+            let position = engine.records[record_index]
+                .normalized
+                .find(needle)
+                .unwrap();
+            SpanAnchor {
+                record_index,
+                normalized_start: position,
+                normalized_end: position + needle.len(),
+                score: 2.0,
+                bridge: false,
+                adds_query_bytes: true,
+            }
+        };
+        let spans = extract_spans(
+            &engine,
+            &[focus(0, "rareneedlezero"), focus(2, "rareneedletwo")],
+            usize::MAX,
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text.contains("rareneedlezero")),
+            "maximum budget dropped the first evidence span: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|span| span.text.contains("rareneedletwo")),
+            "maximum budget dropped the second evidence span: {spans:?}"
+        );
+        let mut indices: Vec<usize> = spans.iter().map(|span| span.record_index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(
+            indices,
+            vec![0, 1, 2],
+            "maximum budget did not pack the session gap"
+        );
+    }
 
     #[test]
     fn line_densities_recompute_after_model_changes() {
@@ -2205,7 +2439,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_source_dialogue_tight_budget_keeps_spans_dense() {
+    fn multi_source_dialogue_tight_budget_keeps_turns_coherent() {
         let mut engine = SpanEngine::new();
         let mut anchors = Vec::new();
         for session in 0..12usize {
@@ -2237,10 +2471,9 @@ mod tests {
             "dialogue spans were treated like wide codebase files: {spans:?}"
         );
         for span in &spans {
-            assert!(
-                estimate_tokens(&span.text) <= 14,
-                "dialogue span exceeded tight widened cap: tokens={} text={:?}",
-                estimate_tokens(&span.text),
+            assert_eq!(
+                span.text, engine.records[span.record_index].text,
+                "short dialogue turn was fragmented: {:?}",
                 span.text
             );
         }
@@ -2655,6 +2888,146 @@ mod tests {
             sessions.len() > 8,
             "query-bearing multi-hop evidence remained capped at eight sessions: {sessions:?}"
         );
+    }
+
+    #[test]
+    fn tight_dialogue_window_prefers_informative_completion_after_focus() {
+        let text = concat!(
+            "user: I need to update records before the end of the week. ",
+            "By the way, I just recently changed my login name, ",
+            "and my old name was zxqsmith, but now it's winterfield."
+        );
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn".into(),
+            source: "memory/S1".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: Some("S1".into()),
+            text: text.into(),
+        });
+        let pos = engine.records[0].normalized.find("login name").unwrap();
+        let spans = extract_spans(
+            &engine,
+            &[SpanAnchor {
+                record_index: 0,
+                normalized_start: pos,
+                normalized_end: pos + "login name".len(),
+                score: 5.0,
+                bridge: false,
+                adds_query_bytes: true,
+            }],
+            500,
+        );
+        assert_eq!(spans.len(), 1, "expected one merged turn span: {spans:?}");
+        assert!(
+            spans[0].text.contains("login name"),
+            "window lost its focus: {:?}",
+            spans[0].text
+        );
+        assert!(
+            spans[0].text.contains("zxqsmith"),
+            "window did not extend to the informative clause completion: {:?}",
+            spans[0].text
+        );
+        assert!(text.contains(&spans[0].text));
+    }
+
+    #[test]
+    fn tight_dialogue_window_preserves_unicode_focus_boundaries() {
+        let text = "ユーザー: 私はログイン名を変えました、旧名は花子です、今は違います。";
+        let mut engine = SpanEngine::new();
+        engine.append_record(RecordInput {
+            id: "turn".into(),
+            source: "memory/S1".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: Some("S1".into()),
+            text: text.into(),
+        });
+        let pos = engine.records[0].normalized.find("ログイン名").unwrap();
+        let spans = extract_spans(
+            &engine,
+            &[SpanAnchor {
+                record_index: 0,
+                normalized_start: pos,
+                normalized_end: pos + "ログイン名".len(),
+                score: 5.0,
+                bridge: false,
+                adds_query_bytes: true,
+            }],
+            500,
+        );
+        assert_eq!(spans.len(), 1, "expected one unicode turn span: {spans:?}");
+        assert!(spans[0].text.contains("ログイン名"));
+        assert!(text.contains(&spans[0].text));
+    }
+
+    #[test]
+    fn direct_dialogue_anchor_survives_bridge_merge() {
+        for reverse in [false, true] {
+            let text = "Alice: qxintro starts a long turn with ordinary filler context, while qxanswer carries the specific fact at the end.";
+            let mut engine = SpanEngine::new();
+            engine.append_record(RecordInput {
+                id: "turn".into(),
+                source: "memory/S1".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("S1".into()),
+                text: text.into(),
+            });
+            let intro = engine.records[0].normalized.find("qxintro").unwrap();
+            let answer = engine.records[0].normalized.find("qxanswer").unwrap();
+            let mut anchors = vec![
+                SpanAnchor {
+                    record_index: 0,
+                    normalized_start: intro,
+                    normalized_end: intro + "qxintro".len(),
+                    score: 100.0,
+                    bridge: true,
+                    adds_query_bytes: false,
+                },
+                SpanAnchor {
+                    record_index: 0,
+                    normalized_start: answer,
+                    normalized_end: answer + "qxanswer".len(),
+                    score: 1.0,
+                    bridge: false,
+                    adds_query_bytes: true,
+                },
+            ];
+            if reverse {
+                anchors.reverse();
+            }
+            let spans = extract_spans(&engine, &anchors, 500);
+            assert_eq!(spans.len(), 1, "turn produced duplicate spans: {spans:?}");
+            assert!(
+                spans[0].text.contains("qxanswer"),
+                "bridge focus overwrote direct evidence (reverse={reverse}): {:?}",
+                spans[0].text
+            );
+        }
+    }
+
+    #[test]
+    fn tight_dialogue_rendering_grounds_relative_dates_when_budget_allows() {
+        let span = ExtractedSpan {
+            record_index: 0,
+            record_id: "S1:1".into(),
+            source: "memory/S1".into(),
+            session_id: Some("S1".into()),
+            timestamp_epoch: None,
+            timestamp_label: Some("1:56 pm on 8 May, 2023".into()),
+            line_start: 1,
+            line_end: 1,
+            byte_start: 0,
+            byte_end: 23,
+            text: "I went there yesterday.".into(),
+            score: 1.0,
+            bridge: false,
+        };
+        assert!(rendered_span_text(&span, 500).contains("[7 May 2023]"));
+        assert!(!rendered_span_text(&span, 60).contains("[7 May 2023]"));
     }
 
     #[test]

@@ -13,7 +13,7 @@
 - dense embeddings
 - LLM calls inside the retrieval engine
 
-Retrieval uses online character-level information theory. An order-3 UTF-8 character surprisal model and a localized counterfactual minimum description length objective select verbatim byte-exact spans under a strict token budget.
+Retrieval uses online character-level information theory. An order-3 UTF-8 character surprisal model and a localized counterfactual minimum description length objective select verbatim byte-exact spans under a strict estimated-token budget.
 
 ## Architecture
 
@@ -66,12 +66,26 @@ target/release/spanmdl mcp --index corpus.spanmdl
 
 The MCP server exposes `spanmdl_index_path`, `spanmdl_append`, `spanmdl_search`, and `spanmdl_status`. With `--index`, it loads the snapshot and `<index>.wal` on startup. Successful indexing compacts the snapshot atomically, while `spanmdl_append` persists one JSONL record to the WAL immediately instead of rewriting the full snapshot.
 
+`spanmdl_search` returns one MCP text block containing the rendered context only. The budget covers that decoded text including headers, separators and verdict. JSON-RPC framing is outside the budget. The built-in `estimate_tokens` count can differ from a model tokenizer. Use CLI `search --json` for structured diagnostics.
+
+A snapshot checkpoints the WAL generation and byte position of the last complete entry. After an interruption between snapshot replacement and WAL removal, startup skips only the compacted prefix of that generation. Later appends, including identical records, remain distinct. Legacy snapshots and plain JSONL logs are readable. A legacy snapshot without a checkpoint replays the entire log because its compaction history is unknown.
+
 Export LoCoMo rows and run the benchmark suite:
 
 ```
 target/release/spanmdl export-locomo --data <locomo10.json> --budget 4500 --out locomo.jsonl
 target/release/spanmdl bench --medium-limit 500 --compare-bm25 --code-dir <repo> --data-dir <data>
 ```
+
+Dialogue benchmarks report literal gold containment separately from TURN and SESSION ID recall. A hit requires the trimmed gold answer as a case-sensitive substring of a single excerpt.
+
+- `spanmdl visible excerpt literal gold containment` checks rendered excerpt bodies, including date annotations. Abstention counts as a miss for every eligible answer.
+- `spanmdl retrieved span literal gold containment` checks verbatim spans retained within the budget, including those hidden on abstention.
+- BM25 checks budgeted excerpts.
+
+Headers, verdicts, state diffs and unselected text do not count. Numbers and booleans use their JSON spelling. Missing, null, blank and non-scalar answers are counted separately and excluded from the denominator. No eligible answers yields `N/A`. This measures lexical coverage only.
+
+For LoCoMo and LongMemEval, `--compare-bm25` runs both the original record baseline and sentence BM25 at the same 500 and 4500 estimated-token limits as spanmdl. Sentence boundaries use periods, question marks, exclamation marks, their Japanese equivalents and newlines. Each ranked excerpt retains its parent turn and session IDs. Both baselines charge one newline per excerpt and truncate the last excerpt to fit. The codebase comparison uses record BM25.
 
 ## Measured results
 
