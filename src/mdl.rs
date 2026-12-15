@@ -26,9 +26,9 @@ fn incomplete_evidence_scale() -> f64 {
         (1.0 - retention) / (1.0 - ALPHA)
     })
 }
-const MAX_QUERY_SEEDS: usize = 24;
+const MAX_QUERY_SEEDS: usize = 48;
 const MIN_POSTING_LIMIT: usize = 256;
-const MAX_POSTING_LIMIT: usize = 2048;
+const MAX_POSTING_LIMIT: usize = 8192;
 const LARGE_CORPUS_RECORDS: usize = 1500;
 const SEED_SKIP_CORPUS_FLOOR: usize = 500;
 const RARITY_CORPUS_FLOOR: usize = 48;
@@ -40,7 +40,11 @@ fn posting_limit(engine: &SpanEngine) -> usize {
 }
 
 fn candidate_limit(engine: &SpanEngine) -> usize {
-    if engine.record_count() >= LARGE_CORPUS_RECORDS {
+    if engine.record_count() >= 12000 {
+        2048
+    } else if engine.record_count() >= 4000 {
+        1024
+    } else if engine.record_count() >= LARGE_CORPUS_RECORDS {
         512
     } else {
         256
@@ -3416,7 +3420,7 @@ pub(crate) fn anchor_limit_for_budget(budget_tokens: usize) -> usize {
     std::env::var("SPANMDL_TUNE_ANCHOR_LIMIT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(if budget_tokens <= 800 { 64 } else { 240 })
+        .unwrap_or(if budget_tokens <= 800 { 128 } else { 240 })
 }
 
 pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchOutput {

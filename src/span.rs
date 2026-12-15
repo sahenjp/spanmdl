@@ -1523,21 +1523,30 @@ pub(crate) fn extract_spans_with_budgets(
         .unwrap_or(0);
     let long_file_corpus = median_anchor_record_len > 2000;
     let long_file_tight = budget_tokens <= 800 && long_file_corpus;
+    let dense_anchors = unique.len() >= 24;
     let compact_body = if budget_tokens <= 800 {
         if long_file_tight {
             (budget_tokens / 10).clamp(24, 55)
+        } else if dense_anchors {
+            14
         } else {
-            10
+            18
         }
+    } else if dense_anchors {
+        32
     } else {
         96
     };
     let expanded_body = if budget_tokens <= 800 {
         if long_file_tight {
             55
+        } else if dense_anchors {
+            32
         } else {
-            40
+            42
         }
+    } else if dense_anchors {
+        64
     } else {
         256
     };
@@ -1546,7 +1555,11 @@ pub(crate) fn extract_spans_with_budgets(
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(if budget_tokens >= TIGHT_DIALOGUE_COHERENT_MIN_BUDGET {
-            TIGHT_DIALOGUE_DIRECT_BODY_TOKENS
+            if dense_anchors && budget_tokens <= 800 {
+                12
+            } else {
+                TIGHT_DIALOGUE_DIRECT_BODY_TOKENS
+            }
         } else {
             compact_body
         });
@@ -1901,7 +1914,7 @@ pub(crate) fn extract_spans_with_budgets(
     // valuable: widen already-selected contiguous line/sentence windows. This
     // uses the residual budget instead of imposing an artificial span-count cap.
     let tight_budget = budget_tokens <= 800;
-    let tight_widened_cap = if long_file_tight { expanded_body } else { 14 };
+    let tight_widened_cap = if long_file_tight { expanded_body } else { 24 };
     for pass in 0..2 {
         if tight_budget && remaining < 8 {
             break;
