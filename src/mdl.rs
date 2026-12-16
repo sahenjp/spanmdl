@@ -7,7 +7,7 @@ use crate::model::{
 use crate::span::{
     compact_group_tag, compact_header_enabled, count_group_labels, extract_spans_with_budgets,
     matched_local_window_range, near_duplicate_window_texts, render_evidence_header,
-    rendered_span_text, sort_spans_for_render, ExtractedSpan, SpanAnchor,
+    rendered_span_text, sort_spans_for_render, DialoguePlan, ExtractedSpan, SpanAnchor,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -1129,7 +1129,13 @@ fn associative_pulses(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(16);
     let mut context_motif_cache: FastMap<usize, Vec<String>> = FastMap::default();
-    let mut cooccurrences: FastMap<String, (f64, f64)> = FastMap::default();
+    struct Cooccurrence {
+        count: f64,
+        query_bits: f64,
+        self_sources: HashSet<usize>,
+        external_targets: HashSet<usize>,
+    }
+    let mut cooccurrences: FastMap<String, Cooccurrence> = FastMap::default();
     for motif in &query_motifs {
         if motif.total_bits <= 0.0 || motif_is_ubiquitous(engine, &motif.text) {
             continue;
@@ -1179,11 +1185,24 @@ fn associative_pulses(
                     {
                         continue;
                     }
-                    let entry = cooccurrences
-                        .entry(neighbor.to_owned())
-                        .or_insert((0.0, 0.0));
-                    entry.0 += distance_weight;
-                    entry.1 = entry.1.max(motif.total_bits);
+                    let entry =
+                        cooccurrences
+                            .entry(neighbor.to_owned())
+                            .or_insert_with(|| Cooccurrence {
+                                count: 0.0,
+                                query_bits: 0.0,
+                                self_sources: HashSet::new(),
+                                external_targets: HashSet::new(),
+                            });
+                    entry.count += distance_weight;
+                    entry.query_bits = entry.query_bits.max(motif.total_bits);
+                    if step == 0 {
+                        if record.session_id.is_none() {
+                            entry.self_sources.insert(hit_record);
+                        }
+                    } else {
+                        entry.external_targets.insert(context_record);
+                    }
                 }
             }
         }
@@ -1205,12 +1224,32 @@ fn associative_pulses(
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.0);
     let mut weighted_neighbors: Vec<WeightedNeighbor> = Vec::new();
-    for (neighbor, (count, query_bits)) in cooccurrences {
-        let hits = seed_indexed_motif_hits(engine, &neighbor, &mut seed_scratch);
-        let df = hits.len();
+    for (neighbor, entry) in cooccurrences {
+        let raw_hits = seed_indexed_motif_hits(engine, &neighbor, &mut seed_scratch);
+        let df = raw_hits.len();
         if df == 0 || posting_df_rate_is_ubiquitous(engine, df) {
             continue;
         }
+        // Do not bounce a non-session record's own step-0 motifs back onto the
+        // same record unless a distinct structural neighbor also links to it;
+        // otherwise long files with many unique tokens self-amplify on
+        // incidental matches.
+        let hits: Vec<_> = if entry.self_sources.is_empty() {
+            raw_hits
+        } else {
+            raw_hits
+                .into_iter()
+                .filter(|(record_index, _, _)| {
+                    !entry.self_sources.contains(record_index)
+                        || entry.external_targets.contains(record_index)
+                })
+                .collect()
+        };
+        if hits.is_empty() {
+            continue;
+        }
+        let count = entry.count;
+        let query_bits = entry.query_bits;
         let support = count / (count + 1.0);
         let repeat = count.clamp(1.0, 8.0).powf(count_power);
         let specificity = (1.0 + (df as f64).ln_1p()).powf(-spec_power);
@@ -3585,18 +3624,38 @@ pub fn search(engine: &SpanEngine, query: &str, budget_tokens: usize) -> SearchO
     if use_set_mdl {
         pair_episode_turns(engine, &analysis, &anchors, &mut span_anchors);
     }
-    let spans = extract_spans_with_budgets(engine, &span_anchors, budget_tokens, span_budget);
+    let mut plan = DialoguePlan::default();
+    let mut spans =
+        extract_spans_with_budgets(engine, &span_anchors, budget_tokens, span_budget, &mut plan);
+    let chat = crate::dialogue::ChatPlan::select(engine, query, budget_tokens, &mut spans);
     let activated: HashSet<usize> = spans.iter().map(|span| span.record_index).collect();
-    let state_diffs = detect_state_diffs(engine, query, &activated);
+    let mut state_diffs = detect_state_diffs(engine, query, &activated);
+    if let Some(chat) = &chat {
+        state_diffs.retain(|diff| chat.relevant_change(&diff.anchor));
+    }
 
     let abstaining = report.verdict == crate::abstain::Verdict::Abstain;
     let mut output_spans = spans;
-    let retrieved_context = fit_rendered_context(
+    let mut retrieved_context = fit_rendered_context(
         &mut output_spans,
         state_diffs.clone(),
         &report,
         budget_tokens,
     );
+    if (chat.is_some() || !plan.is_empty()) && !output_spans.is_empty() {
+        let slack = budget_tokens.saturating_sub(estimate_tokens(&retrieved_context));
+        if let Some(chat) = chat {
+            chat.widen(engine, &mut output_spans, budget_tokens, slack);
+        } else {
+            plan.apply(engine, &mut output_spans, budget_tokens, slack);
+        }
+        retrieved_context = fit_rendered_context(
+            &mut output_spans,
+            state_diffs.clone(),
+            &report,
+            budget_tokens,
+        );
+    }
     let rendered = if abstaining {
         fit_rendered_context(&mut Vec::new(), Vec::new(), &report, budget_tokens)
     } else {
@@ -5732,6 +5791,155 @@ mod tests {
         assert!(
             boosted || bridges.iter().any(|anchor| [1, 3].contains(&anchor.record_index)),
             "rare payload did not boost target instances: before={before:?} after={after:?} bridges={bridges:?}"
+        );
+    }
+
+    #[test]
+    fn ragged_ascii_boundary_bleed_does_not_outrank_exact_code_identifier() {
+        let mut engine = SpanEngine::new();
+        let padding = "def ordinary_helper_step(value):\n    return value + 1\n".repeat(45);
+        for index in 0..24usize {
+            let text = match index {
+                0 => format!(
+                    "{padding}\n# common filler how did does caroline retrieval interface\n"
+                ),
+                1 => format!(
+                    "{padding}\n# common filler tries the short statement for logging\n"
+                ),
+                2 => format!(
+                    "{padding}\n# common filler does caroline study retrieval interface\n"
+                ),
+                3 => format!(
+                    "{padding}\ndef compile_pipeline_stages(graph):\n    return link_stage_changes(graph)\n"
+                ),
+                4 => format!(
+                    "{padding}\nfrom engine.compiler import compile_pipeline_stages\n"
+                ),
+                _ => format!(
+                    "{padding}\n# common module {index} manages stages and comments\n"
+                ),
+            };
+            engine.append_record(RecordInput {
+                id: format!("src/mod_{index}.py"),
+                source: format!("src/mod_{index}.py"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text,
+            });
+        }
+        engine.prepare();
+
+        let query = "How does compile_pipeline_stages link stage changes?";
+        let output = search(&engine, query, 500);
+        assert_ne!(output.verdict, crate::abstain::Verdict::Abstain);
+        assert!(output.estimated_tokens <= 500);
+        assert!(
+            output
+                .spans
+                .iter()
+                .any(|span| span.text.contains("compile_pipeline_stages")),
+            "exact identifier missing at 500 tokens: {:?}",
+            output.spans
+        );
+        for span in &output.spans {
+            let record = engine.record(span.record_index).unwrap();
+            assert!(
+                record.text.contains(&span.text),
+                "extracted span was not verbatim"
+            );
+        }
+
+        let absent = search(
+            &engine,
+            "How does nonexistent_zxqv_stage_compiler detect state changes?",
+            500,
+        );
+        assert_ne!(
+            absent.verdict,
+            crate::abstain::Verdict::Grounded,
+            "absent identifier was grounded: {:?}",
+            absent.verdict
+        );
+    }
+
+    #[test]
+    fn associative_pulses_do_not_self_echo_long_file_private_tokens() {
+        let mut engine = SpanEngine::new();
+        for index in 0..24usize {
+            let text = if index < 5 {
+                let unique_hashes: String = (0..16)
+                    .map(|k| format!("hash{index:02}x{k:02}qzxv{index}k{k}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "# comment: this module does not mutate input\n{}\n{unique_hashes}\n",
+                    "x = 1\n".repeat(400)
+                )
+            } else {
+                format!("# neutral file {index}\nvalue = {index}\n")
+            };
+            engine.append_record(RecordInput {
+                id: format!("file_{index}.py"),
+                source: format!("src/file_{index}.py"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: None,
+                text,
+            });
+        }
+        engine.prepare();
+
+        let analysis = QueryAnalysis::new(&engine, "How does this module work?");
+        let pulses = associative_pulses(&engine, &analysis);
+        for record_index in 0..5 {
+            let gain = pulses
+                .iter()
+                .find(|(idx, _)| *idx == record_index)
+                .map(|(_, pulse)| pulse.gain)
+                .unwrap_or(0.0);
+            assert!(
+                gain == 0.0,
+                "long file {record_index} self-echoed its own private tokens: gain={gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialogue_speaker_names_retain_shannon_capacity() {
+        let mut engine = SpanEngine::new();
+        for index in 0..24usize {
+            let text = if index < 8 {
+                format!("Caroline: ordinary smalltalk turn {index}")
+            } else if index == 23 {
+                "Melanie: unique answer zxqvkiln".to_owned()
+            } else {
+                format!("Melanie: routine turn {index}")
+            };
+            engine.append_record(RecordInput {
+                id: format!("turn_{index}"),
+                source: "memory/S1".into(),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some("S1".into()),
+                text,
+            });
+        }
+        engine.prepare();
+
+        let analysis = QueryAnalysis::new(&engine, "What did Caroline say about zxqvkiln?");
+        let candidates = retrieve_direct_candidates(&engine, &analysis);
+        let speaker_pos = analysis.normalized.find("caroline").unwrap();
+        let speaker_cap = record_channel_capacity(8, engine.record_count());
+        let max_speaker_weight = candidates
+            .iter()
+            .flat_map(|candidate| candidate.matches.iter())
+            .filter(|matched| matched.query_start <= speaker_pos && speaker_pos < matched.query_end)
+            .map(|matched| matched.weight)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_speaker_weight <= speaker_cap + 1e-9,
+            "dialogue speaker name escaped Shannon capacity: weight={max_speaker_weight} cap={speaker_cap}"
         );
     }
 }

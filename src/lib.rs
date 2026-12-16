@@ -1,6 +1,7 @@
 pub mod abstain;
 pub mod bench;
 pub mod cli;
+mod dialogue;
 pub mod embed;
 pub mod fork;
 pub mod mcp;

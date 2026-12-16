@@ -188,6 +188,28 @@ fn character_bigrams(text: &str) -> FastMap<(char, char), usize> {
     out
 }
 
+// Hash collisions can only increase the multiset intersection. Reject a
+// pair cheaply when even that upper bound falls short of the exact cutoff.
+fn may_share_bigrams(a: &str, b: &str, threshold: f64) -> bool {
+    fn histogram(text: &str) -> ([usize; 128], usize) {
+        let mut bins = [0; 128];
+        let mut total = 0;
+        let mut chars = text.chars();
+        if let Some(mut prev) = chars.next() {
+            for next in chars {
+                bins[(prev as usize * 31 + next as usize) & 127] += 1;
+                total += 1;
+                prev = next;
+            }
+        }
+        (bins, total)
+    }
+    let (left, n) = histogram(a);
+    let (right, m) = histogram(b);
+    let upper: usize = left.iter().zip(right.iter()).map(|(x, y)| x.min(y)).sum();
+    upper as f64 >= threshold * n.min(m) as f64
+}
+
 pub(crate) fn character_bigram_overlap(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
@@ -237,7 +259,8 @@ pub(crate) fn near_duplicate_window_texts(
             return false;
         }
     }
-    character_bigram_overlap(left, right) >= 0.85
+    const THRESHOLD: f64 = 0.85;
+    may_share_bigrams(left, right, THRESHOLD) && character_bigram_overlap(left, right) >= THRESHOLD
 }
 
 pub(crate) fn near_duplicate_focus_windows(
@@ -1348,12 +1371,110 @@ impl EpisodePacker<'_> {
     }
 }
 
+/// Preserve greedy priority across chronological sorting and final trimming.
+/// Dense dialogue has at most one excerpt per record.
+#[derive(Default)]
+pub(crate) struct DialoguePlan {
+    anchors: Vec<SpanAnchor>,
+}
+
+impl DialoguePlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+    pub(crate) fn apply(
+        &self,
+        engine: &SpanEngine,
+        spans: &mut [ExtractedSpan],
+        budget: usize,
+        slack: usize,
+    ) {
+        if self.anchors.is_empty() || spans.len() < 2 {
+            return;
+        }
+        let positions: FastMap<_, _> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, span)| (span.record_index, i))
+            .collect();
+        let mut ranked: Vec<_> = self
+            .anchors
+            .iter()
+            .filter_map(|a| {
+                let i = *positions.get(&a.record_index)?;
+                Some((*a, i, rendered_span_text_tokens(&spans[i], budget)))
+            })
+            .collect();
+        let protected = ranked.len().div_ceil(3);
+        let (leaders, tail) = ranked.split_at_mut(protected);
+        let mut saved = slack;
+        let mut donors = Vec::new();
+        for &(anchor, i, cost) in tail.iter().rev() {
+            if saved >= budget / 4 {
+                break;
+            }
+            if cost <= 5 || anchor.adds_query_bytes {
+                continue;
+            }
+            // Snapping to word boundaries can undershoot the minimum.
+            // Retry with a wider window before giving up on this turn.
+            for limit in [6, 8] {
+                let Some(shorter) = extract_one(engine, anchor, limit) else {
+                    continue;
+                };
+                let reduced = rendered_span_text_tokens(&shorter, budget);
+                if (5..cost).contains(&reduced) {
+                    saved += cost - reduced;
+                    donors.push((i, cost - reduced, shorter));
+                    break;
+                }
+            }
+        }
+        // Use spare capacity and saved body tokens. Headers, separators, verdicts and
+        // state diffs remain unchanged, including when the context was full.
+        leaders.sort_by(|a, b| {
+            b.0.score
+                .total_cmp(&a.0.score)
+                .then(a.0.record_index.cmp(&b.0.record_index))
+        });
+        for &(anchor, i, cost) in leaders.iter() {
+            if saved < 4 {
+                break;
+            }
+            let limit = (cost + saved).min(48);
+            if limit <= cost {
+                continue;
+            }
+            let Some(wider) = extract_one(engine, anchor, limit) else {
+                continue;
+            };
+            let new_cost = rendered_span_text_tokens(&wider, budget);
+            if new_cost > cost && new_cost - cost <= saved {
+                spans[i] = wider;
+                saved -= new_cost - cost;
+            }
+        }
+        // Leave unneeded donors intact, preferring higher-ranked turns.
+        for (i, delta, shorter) in donors.into_iter().rev() {
+            if saved >= delta {
+                saved -= delta;
+            } else {
+                spans[i] = shorter;
+            }
+        }
+    }
+}
+
 pub fn extract_spans(
     engine: &SpanEngine,
     anchors: &[SpanAnchor],
     budget_tokens: usize,
 ) -> Vec<ExtractedSpan> {
-    extract_spans_with_budgets(engine, anchors, budget_tokens, budget_tokens)
+    let mut plan = DialoguePlan::default();
+    let mut spans =
+        extract_spans_with_budgets(engine, anchors, budget_tokens, budget_tokens, &mut plan);
+    plan.apply(engine, &mut spans, budget_tokens, 0);
+    spans
 }
 
 pub(crate) fn extract_spans_with_budgets(
@@ -1361,6 +1482,7 @@ pub(crate) fn extract_spans_with_budgets(
     anchors: &[SpanAnchor],
     budget_tokens: usize,
     spend_tokens: usize,
+    plan: &mut DialoguePlan,
 ) -> Vec<ExtractedSpan> {
     if budget_tokens == 0 || anchors.is_empty() {
         return Vec::new();
@@ -1739,6 +1861,9 @@ pub(crate) fn extract_spans_with_budgets(
         .iter()
         .map(|anchor| anchor.score)
         .fold(0.0f64, f64::max);
+    let tight_dialogue = (TIGHT_DIALOGUE_COHERENT_MIN_BUDGET..=800).contains(&budget_tokens)
+        && dense_anchors
+        && group_keys.iter().all(|key| key.1.is_some());
     let episode_reserve_tokens = if episode_mode {
         let fraction = tune_f64("SPANMDL_TUNE_EPISODE_RESERVE", 0.10).clamp(0.0, 0.40);
         ((spend_tokens.min(budget_tokens)) as f64 * fraction) as usize
@@ -1749,14 +1874,16 @@ pub(crate) fn extract_spans_with_budgets(
         if episode_reserve_tokens > 0 && remaining <= episode_reserve_tokens {
             break;
         }
+        // The set of selected groups cannot change during this scan.
+        let at_group_cap = budget_tokens > 800
+            && group_tokens.keys().filter(|key| key.1.is_some()).count() >= max_dialogue_groups;
         let mut best: Option<(usize, f64)> = None;
         for (index, anchor) in unique.iter().enumerate() {
             if used[index] {
                 continue;
             }
-            let past_group_cap = budget_tokens > 800
+            let past_group_cap = at_group_cap
                 && group_keys[index].1.is_some()
-                && selected_dialogue_group_count(&chosen) >= max_dialogue_groups
                 && !group_tokens.contains_key(&group_keys[index]);
             let breadth_exempt = anchor.score >= 0.30 * strongest_score
                 || (!anchor.bridge && anchor.adds_query_bytes);
@@ -1802,15 +1929,16 @@ pub(crate) fn extract_spans_with_budgets(
             } else {
                 1.0
             };
-            let adjacent_scale = if engine.record(anchor.record_index).is_some_and(|record| {
-                chosen.iter().any(|(chosen_anchor, _, _, _)| {
-                    anchor.record_index != chosen_anchor.record_index
-                        && anchor.record_index.abs_diff(chosen_anchor.record_index) <= 2
-                        && engine
-                            .record(chosen_anchor.record_index)
-                            .is_some_and(|chosen_record| same_record_context(record, chosen_record))
-                })
-            }) {
+            let adjacent_scale = if adjacent_boost != 1.0
+                && engine.record(anchor.record_index).is_some_and(|record| {
+                    chosen.iter().any(|(chosen_anchor, _, _, _)| {
+                        anchor.record_index != chosen_anchor.record_index
+                            && anchor.record_index.abs_diff(chosen_anchor.record_index) <= 2
+                            && engine.record(chosen_anchor.record_index).is_some_and(
+                                |chosen_record| same_record_context(record, chosen_record),
+                            )
+                    })
+                }) {
                 adjacent_boost
             } else {
                 1.0
@@ -1989,6 +2117,9 @@ pub(crate) fn extract_spans_with_budgets(
         }
     }
 
+    if tight_dialogue {
+        plan.anchors = chosen.iter().map(|entry| entry.0).collect();
+    }
     let mut spans: Vec<_> = chosen.into_iter().map(|(_, span, _, _)| span).collect();
     sort_spans_for_render(&mut spans);
     spans
@@ -2032,6 +2163,112 @@ pub fn sort_spans_for_render(spans: &mut [ExtractedSpan]) {
 mod tests {
     use super::*;
     use crate::model::RecordInput;
+
+    #[test]
+    fn bigram_filter_keeps_exact_matches_at_the_cutoff_and_hash_collisions() {
+        let left = "abcdefghijklmnopqrstu";
+        let right = "abcdefghijklmnopqrXYZ";
+        assert_eq!(character_bigram_overlap(left, right), 0.85);
+        assert!(may_share_bigrams(left, right, 0.85));
+        assert!(!may_share_bigrams("aaaa", "bbbb", 0.85));
+        // Adding 128 to each scalar preserves its bucket but not the bigram.
+        let collision = "áááá";
+        assert!(may_share_bigrams("aaaa", collision, 0.85));
+        assert_eq!(character_bigram_overlap("aaaa", collision), 0.0);
+        for text in ["会話の記録です。", "🦀🦀🦀abc", "abaababababab", "éé"] {
+            for (end, _) in text.char_indices().skip(2) {
+                assert!(may_share_bigrams(&text[..end], text, 0.85));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_dialogue_widens_leading_evidence_without_losing_turns() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        for index in 0..48 {
+            let session = format!("s{index}");
+            engine.append_record(RecordInput {
+                id: format!("t{index}"),
+                source: format!("conversation/{session}"),
+                session_id: Some(session),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                text: format!("user: The shipment will arrive at the station on Friday near platform seven, gate {index}."),
+            });
+            let start = engine.records[index].normalized.find("shipment").unwrap();
+            anchors.push(SpanAnchor {
+                record_index: index,
+                normalized_start: start,
+                normalized_end: start + "shipment".len(),
+                score: 100.0 - index as f64,
+                bridge: false,
+                adds_query_bytes: index == 0,
+            });
+        }
+        let spans = extract_spans(&engine, &anchors, 500);
+        let first = &spans[0];
+        assert!(first.text.contains("Friday"), "{}", first.text);
+        assert!(spans.len() >= 24);
+        let mut cost = 0;
+        for span in &spans {
+            let record = &engine.records[span.record_index];
+            assert_eq!(span.text, record.text[span.byte_start..span.byte_end]);
+            assert!(span.text.contains("shipment"));
+            cost += estimate_tokens(&render_group_header(
+                &span.source,
+                span.session_id.as_deref(),
+                None,
+                true,
+            ));
+            cost += rendered_span_text_tokens(span, 500) + 1;
+        }
+        assert!(cost <= 500, "spent {cost}");
+        let mut plan = DialoguePlan::default();
+        let mut original = extract_spans_with_budgets(&engine, &anchors, 500, 500, &mut plan);
+        let ids =
+            |items: &[ExtractedSpan]| items.iter().map(|s| s.record_index).collect::<Vec<_>>();
+        assert_eq!(ids(&spans), ids(&original));
+        assert!(first.text.len() > original[0].text.len());
+
+        // With every turn protected, only measured render slack can fund growth.
+        let mut protected = DialoguePlan {
+            anchors: plan.anchors.clone(),
+        };
+        for anchor in &mut protected.anchors {
+            anchor.adds_query_bytes = true;
+        }
+        let mut funded = original.clone();
+        protected.apply(&engine, &mut funded, 500, 0);
+        assert_eq!(funded[0].text, original[0].text);
+        protected.apply(&engine, &mut funded, 500, 24);
+        assert_eq!(ids(&funded), ids(&original));
+        assert!(funded[0].text.contains("Friday"));
+        let mut spent = 0;
+        for (before, after) in original.iter().zip(&funded) {
+            let old = rendered_span_text_tokens(before, 500);
+            let new = rendered_span_text_tokens(after, 500);
+            assert!(new >= old);
+            spent += new - old;
+        }
+        assert!((1..=24).contains(&spent));
+
+        // Simulate a verdict or state diff displacing several excerpts.
+        // Reallocation must work on surviving IDs, not stale vector indices.
+        original.retain(|span| span.record_index % 3 != 0);
+        let retained = ids(&original);
+        let body_cost = |items: &[ExtractedSpan]| {
+            items
+                .iter()
+                .map(|s| rendered_span_text_tokens(s, 500))
+                .sum::<usize>()
+        };
+        let initial = body_cost(&original);
+        plan.apply(&engine, &mut original, 500, 0);
+        assert_eq!(ids(&original), retained);
+        assert!(body_cost(&original) <= initial);
+        assert!(original[0].text.contains("Friday"));
+    }
 
     #[test]
     fn maximum_budget_selects_and_packs_session_evidence() {
