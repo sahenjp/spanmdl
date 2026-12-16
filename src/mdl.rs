@@ -28,7 +28,7 @@ fn incomplete_evidence_scale() -> f64 {
 }
 const MAX_QUERY_SEEDS: usize = 48;
 const MIN_POSTING_LIMIT: usize = 256;
-const MAX_POSTING_LIMIT: usize = 8192;
+const MAX_POSTING_LIMIT: usize = 2048;
 const LARGE_CORPUS_RECORDS: usize = 1500;
 const SEED_SKIP_CORPUS_FLOOR: usize = 500;
 const RARITY_CORPUS_FLOOR: usize = 48;

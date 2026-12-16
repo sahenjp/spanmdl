@@ -1611,6 +1611,8 @@ pub(crate) fn extract_spans_with_budgets(
                 && whole_record_tokens.is_some_and(|tokens| tokens <= expanded_body)
             {
                 whole_record_tokens.unwrap_or(0).max(1)
+            } else if let Some(whole_tokens) = whole_record_tokens {
+                nominal_body.min(whole_tokens).max(1)
             } else {
                 nominal_body
             }
@@ -1945,7 +1947,7 @@ pub(crate) fn extract_spans_with_budgets(
                     .record(anchor.record_index)
                     .is_some_and(|record| record.session_id.is_some())
             {
-                tight_direct_body
+                expanded_body
             } else if tight_budget {
                 tight_widened_cap
             } else if budget_tokens > 800
@@ -3080,5 +3082,78 @@ mod tests {
         );
         assert!(span.text.contains("qxneedle"));
         assert!(text.contains(&span.text));
+    }
+
+    #[test]
+    fn twenty_four_short_conversations_retain_all_answers_at_budget_800() {
+        let mut engine = SpanEngine::new();
+        let mut anchors = Vec::new();
+        for i in 0..24 {
+            let text = format!(
+                "Alice: Office {i}? Bob: Office {i} is on floor {}.",
+                100 + i
+            );
+            let record_index = engine.append_record(RecordInput {
+                id: format!("conv-{i}"),
+                source: format!("memory/S{i}"),
+                timestamp_epoch: None,
+                timestamp_label: None,
+                session_id: Some(format!("S{i}")),
+                text,
+            });
+            let pos = engine.records[record_index]
+                .normalized
+                .find("office")
+                .unwrap();
+            anchors.push(SpanAnchor {
+                record_index,
+                normalized_start: pos,
+                normalized_end: pos + "office".len(),
+                score: 5.0,
+                bridge: false,
+                adds_query_bytes: true,
+            });
+        }
+        let spans = extract_spans(&engine, &anchors, 800);
+        assert_eq!(
+            spans.len(),
+            24,
+            "expected all 24 conversations to be retained"
+        );
+        for i in 0..24 {
+            let expected = format!("floor {}", 100 + i);
+            assert!(
+                spans.iter().any(|span| span.text.contains(&expected)),
+                "missing answer {expected:?} in extracted spans"
+            );
+        }
+    }
+
+    #[test]
+    fn short_single_document_not_excluded_at_budget_92() {
+        let mut engine = SpanEngine::new();
+        let record_index = engine.append_record(RecordInput {
+            id: "doc-0".into(),
+            source: "notes/zebra.md".into(),
+            timestamp_epoch: None,
+            timestamp_label: None,
+            session_id: None,
+            text: "Zebraxylophone".into(),
+        });
+        let pos = engine.records[record_index]
+            .normalized
+            .find("zebraxylophone")
+            .unwrap();
+        let anchors = vec![SpanAnchor {
+            record_index,
+            normalized_start: pos,
+            normalized_end: pos + "zebraxylophone".len(),
+            score: 5.0,
+            bridge: false,
+            adds_query_bytes: true,
+        }];
+        let spans = extract_spans(&engine, &anchors, 92);
+        assert_eq!(spans.len(), 1, "expected short document to be retained");
+        assert!(spans[0].text.contains("Zebraxylophone"));
     }
 }
